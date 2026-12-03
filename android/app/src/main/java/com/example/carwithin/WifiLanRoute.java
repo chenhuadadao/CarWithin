@@ -6,28 +6,115 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.RouteInfo;
+import android.net.wifi.WifiNetworkSpecifier;
+import android.os.Build;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Ordinary Wi-Fi LAN route (SoftAP / router) independent of Android Wi-Fi Direct ({@link P2pController}).
+ * Ordinary Wi-Fi LAN route (SoftAP / router / app-scoped {@link WifiNetworkSpecifier}) independent
+ * of Android Wi-Fi Direct ({@link P2pController}).
  *
- * <p>Explicitly binds sockets to the active {@link NetworkCapabilities#TRANSPORT_WIFI} {@link Network}
- * even when the dashboard hotspot has no Internet access, preventing Android from routing traffic
- * over cellular data.
+ * <p>Explicitly binds sockets to the active or app-requested {@link NetworkCapabilities#TRANSPORT_WIFI}
+ * {@link Network} even when the dashboard hotspot has no Internet access, preventing Android from
+ * routing traffic over cellular data.
  */
-public final class WifiLanRoute {
+public final class WifiLanRoute implements AutoCloseable {
+    public static final long DEFAULT_SPECIFIER_TIMEOUT_MS = 15_000L;
+    private static final long LINK_PROPERTIES_WAIT_MS = 5_000L;
+
+    /** Parameters for app-scoped {@link WifiNetworkSpecifier} direct hotspot connection. */
+    public record HotspotConfig(String ssid, String passphrase, boolean hiddenSsid) {
+        public HotspotConfig {
+            ssid = ssid == null ? "" : ssid.trim();
+            passphrase = passphrase == null ? "" : passphrase;
+        }
+
+        public boolean hasSsid() {
+            return !ssid.isEmpty();
+        }
+
+        public boolean isOpenNetwork() {
+            return passphrase.isEmpty();
+        }
+
+        public void validate() throws IOException {
+            if (ssid.isEmpty()) {
+                throw new IOException("热点名称 (SSID) 不能为空");
+            }
+            if (ssid.getBytes(StandardCharsets.UTF_8).length > 32) {
+                throw new IOException("热点名称 (SSID) 长度不能超过 32 字节：" + ssid);
+            }
+            if (!passphrase.isEmpty()) {
+                if (passphrase.length() < 8 || passphrase.length() > 63) {
+                    throw new IOException("WPA2 热点密码长度须为 8～63 位（无密码请留空）");
+                }
+                for (int i = 0; i < passphrase.length(); i++) {
+                    char c = passphrase.charAt(i);
+                    if (c < 32 || c > 126) {
+                        throw new IOException("WPA2 热点密码仅支持可见 ASCII 字符");
+                    }
+                }
+            }
+        }
+    }
+
+    /** Pure JVM-testable blueprint used to construct {@link WifiNetworkSpecifier} and {@link NetworkRequest}. */
+    public record SpecifierPlan(
+            String ssid,
+            String wpa2Passphrase,
+            boolean hiddenSsid,
+            boolean openNetwork,
+            boolean requiresWifiTransport,
+            boolean removesInternetCapability) {}
+
+    /** Progress callbacks emitted while requesting an app-scoped Wi-Fi hotspot. */
+    public interface ConnectListener {
+        default void onLog(String message) {}
+        default void onStatus(String status) {}
+    }
+
+    /** Resolved target IPv4 paired with whether it was explicitly entered by the user. */
+    public record TargetSelection(Inet4Address address, boolean manual) {}
+
+    private static final class NetworkLease {
+        private final AtomicBoolean released = new AtomicBoolean(false);
+        private final Runnable releaseAction;
+
+        NetworkLease(Runnable releaseAction) {
+            this.releaseAction = releaseAction;
+        }
+
+        boolean isManaged() {
+            return releaseAction != null;
+        }
+
+        void release() {
+            if (releaseAction != null && released.compareAndSet(false, true)) {
+                releaseAction.run();
+            }
+        }
+    }
+
     private final Inet4Address localAddress;
     private final Inet4Address remoteAddress;
     private final Network network;
     private final String interfaceName;
     private final boolean manualTarget;
+    private final NetworkLease lease;
+    private final boolean p2pRoute;
 
     public WifiLanRoute(
             Inet4Address localAddress,
@@ -35,11 +122,35 @@ public final class WifiLanRoute {
             Network network,
             String interfaceName,
             boolean manualTarget) {
+        this(localAddress, remoteAddress, network, interfaceName, manualTarget, (NetworkLease) null, false);
+    }
+
+    WifiLanRoute(
+            Inet4Address localAddress,
+            Inet4Address remoteAddress,
+            Network network,
+            String interfaceName,
+            boolean manualTarget,
+            Runnable releaseAction) {
+        this(localAddress, remoteAddress, network, interfaceName, manualTarget,
+                releaseAction == null ? null : new NetworkLease(releaseAction), false);
+    }
+
+    private WifiLanRoute(
+            Inet4Address localAddress,
+            Inet4Address remoteAddress,
+            Network network,
+            String interfaceName,
+            boolean manualTarget,
+            NetworkLease lease,
+            boolean p2pRoute) {
         this.localAddress = Objects.requireNonNull(localAddress, "localAddress");
         this.remoteAddress = Objects.requireNonNull(remoteAddress, "remoteAddress");
         this.network = network;
         this.interfaceName = interfaceName == null ? "" : interfaceName;
         this.manualTarget = manualTarget;
+        this.lease = lease;
+        this.p2pRoute = p2pRoute;
     }
 
     public Inet4Address localAddress() {
@@ -62,8 +173,49 @@ public final class WifiLanRoute {
         return manualTarget;
     }
 
+    /** Returns {@code true} if this route wraps a Wi-Fi Direct {@link P2pController.Route}. */
+    public boolean isP2pRoute() {
+        return p2pRoute;
+    }
+
+    /** Returns {@code true} if this route owns an app-scoped {@link ConnectivityManager.NetworkCallback}. */
+    public boolean isAppManagedNetwork() {
+        return lease != null && lease.isManaged();
+    }
+
+    /** Releases any app-scoped {@code ConnectivityManager.NetworkCallback} (idempotent). */
+    public void release() {
+        if (lease != null) {
+            lease.release();
+        }
+    }
+
+    @Override
+    public void close() {
+        release();
+    }
+
     public WifiLanRoute withRemoteAddress(Inet4Address nextRemote, boolean manual) {
-        return new WifiLanRoute(localAddress, nextRemote, network, interfaceName, manual);
+        return new WifiLanRoute(localAddress, nextRemote, network, interfaceName, manual, lease, p2pRoute);
+    }
+
+    /**
+     * Adapts a verified Wi-Fi Direct {@link P2pController.Route} ({@code p2p0}, phone local IPv4,
+     * dashboard GO {@code 192.168.49.1}, optional {@link Network}) for {@link PxcConnection}.
+     *
+     * <p>Does not own a {@link WifiNetworkSpecifier} lease, so {@link #close()} is a no-op and
+     * leaves {@link P2pController}'s group intact.
+     */
+    public static WifiLanRoute fromP2pRoute(P2pController.Route route) {
+        Objects.requireNonNull(route, "route");
+        return new WifiLanRoute(
+                Objects.requireNonNull(route.local(), "route.local"),
+                Objects.requireNonNull(route.remote(), "route.remote"),
+                route.network(),
+                route.iface(),
+                false,
+                null,
+                true);
     }
 
     /** Creates a loopback route strictly for local unit / simulation tests. */
@@ -119,24 +271,293 @@ public final class WifiLanRoute {
             throw new IOException("未检测到已连接的 Wi-Fi 网络或本机 IPv4，请先加入仪表热点");
         }
 
-        String trimmedManual = manualTargetIp == null ? "" : manualTargetIp.trim();
-        Inet4Address target;
-        boolean manual;
-        if (!trimmedManual.isEmpty()) {
-            target = validateTargetIpv4(trimmedManual, bestLocal);
-            manual = true;
-        } else if (bestGateway != null) {
-            target = bestGateway;
-            manual = false;
-        } else {
-            target = deriveGateway(bestLocal);
-            if (target == null || target.equals(bestLocal)) {
-                throw new IOException("无法从本机地址 " + bestLocal.getHostAddress() + " 推算仪表默认网关，请手动填写仪表 IP");
+        TargetSelection selected = resolveTargetIpv4(bestLocal, bestGateway, manualTargetIp);
+        return new WifiLanRoute(bestLocal, selected.address(), bestNetwork, bestLinks.getInterfaceName(), selected.manual());
+    }
+
+    /**
+     * Resolves a Wi-Fi LAN route: when {@code hotspot} carries a non-empty SSID, connects directly
+     * via Android {@link WifiNetworkSpecifier} and returns an app-managed route (caller must call
+     * {@link #close()} / {@link #release()} when done); otherwise falls back untouched to
+     * {@link #resolveActiveWifi(Context, String)}.
+     */
+    public static WifiLanRoute resolveRoute(
+            Context context,
+            HotspotConfig hotspot,
+            String manualTargetIp,
+            long timeoutMs,
+            ConnectListener listener) throws IOException {
+        if (hotspot == null || !hotspot.hasSsid()) {
+            if (listener != null) {
+                listener.onLog("未填写热点 SSID，复用当前系统已连接的普通 Wi-Fi");
             }
-            manual = false;
+            return resolveActiveWifi(context, manualTargetIp);
+        }
+        return connectWifiHotspot(context, hotspot, manualTargetIp, timeoutMs, listener);
+    }
+
+    /** Validates {@code hotspot} and returns the pure JVM-testable specifier/request plan. */
+    public static SpecifierPlan planWifiNetworkRequest(HotspotConfig hotspot) throws IOException {
+        Objects.requireNonNull(hotspot, "hotspot");
+        hotspot.validate();
+        return new SpecifierPlan(
+                hotspot.ssid(),
+                hotspot.isOpenNetwork() ? null : hotspot.passphrase(),
+                hotspot.hiddenSsid(),
+                hotspot.isOpenNetwork(),
+                true,
+                true);
+    }
+
+    /** Builds an Android 10+ {@link WifiNetworkSpecifier} from validated {@link HotspotConfig}. */
+    public static WifiNetworkSpecifier buildWifiNetworkSpecifier(HotspotConfig hotspot) throws IOException {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            throw new IOException("当前 Android 版本低于 Android 10 (API 29)，不支持应用直连热点，请留空 SSID 并在系统 Wi-Fi 中手动连接");
+        }
+        SpecifierPlan plan = planWifiNetworkRequest(hotspot);
+        WifiNetworkSpecifier.Builder builder = new WifiNetworkSpecifier.Builder()
+                .setSsid(plan.ssid())
+                .setIsHiddenSsid(plan.hiddenSsid());
+        if (!plan.openNetwork() && plan.wpa2Passphrase() != null) {
+            builder.setWpa2Passphrase(plan.wpa2Passphrase());
+        }
+        return builder.build();
+    }
+
+    /** Builds a local-only Wi-Fi {@link NetworkRequest} explicitly removing {@code NET_CAPABILITY_INTERNET}. */
+    public static NetworkRequest buildWifiNetworkRequest(WifiNetworkSpecifier specifier) {
+        Objects.requireNonNull(specifier, "specifier");
+        return new NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(specifier)
+                .build();
+    }
+
+    /**
+     * Requests an app-scoped exclusive Wi-Fi connection to a hidden or restricted dashboard hotspot
+     * using {@link WifiNetworkSpecifier} + {@link ConnectivityManager#requestNetwork}.
+     *
+     * <p>The returned {@link WifiLanRoute} owns the {@link ConnectivityManager.NetworkCallback}
+     * lease and process network binding; callers MUST invoke {@link #close()} or {@link #release()}
+     * when stopping the session.
+     */
+    public static WifiLanRoute connectWifiHotspot(
+            Context context,
+            HotspotConfig hotspot,
+            String manualTargetIp,
+            long timeoutMs,
+            ConnectListener listener) throws IOException {
+        Objects.requireNonNull(context, "context");
+        Objects.requireNonNull(hotspot, "hotspot");
+        long effectiveTimeoutMs = timeoutMs > 0 ? timeoutMs : DEFAULT_SPECIFIER_TIMEOUT_MS;
+        hotspot.validate();
+        String trimmedManual = manualTargetIp == null ? "" : manualTargetIp.trim();
+        if (!trimmedManual.isEmpty()) {
+            validateTargetIpv4(trimmedManual, null);
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            throw new IOException("当前 Android 版本低于 Android 10 (API 29)，不支持 WifiNetworkSpecifier 热点直连，请留空 SSID 并手动连接仪表 Wi-Fi");
         }
 
-        return new WifiLanRoute(bestLocal, target, bestNetwork, bestLinks.getInterfaceName(), manual);
+        ConnectivityManager cm = (ConnectivityManager) context.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            throw new IOException("系统网络服务不可用");
+        }
+
+        WifiNetworkSpecifier specifier = buildWifiNetworkSpecifier(hotspot);
+        NetworkRequest request = buildWifiNetworkRequest(specifier);
+
+        emitStatus(listener, "正在向系统请求连接热点 " + hotspot.ssid() + "…");
+        emitLog(listener, "正在向系统请求连接热点 " + hotspot.ssid()
+                + "（隐藏网络=" + hotspot.hiddenSsid()
+                + "，加密=" + (hotspot.isOpenNetwork() ? "开放无密码" : "WPA2")
+                + "，超时 " + (effectiveTimeoutMs / 1000L) + "s）…");
+
+        CountDownLatch availableLatch = new CountDownLatch(1);
+        CountDownLatch readyLatch = new CountDownLatch(1);
+        AtomicReference<Network> connectedNetwork = new AtomicReference<>();
+        AtomicReference<LinkProperties> connectedProps = new AtomicReference<>();
+        AtomicReference<Inet4Address> connectedLocal = new AtomicReference<>();
+        AtomicReference<String> errorReason = new AtomicReference<>();
+        AtomicBoolean released = new AtomicBoolean(false);
+
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                connectedNetwork.set(network);
+                emitStatus(listener, "系统已授权连接 " + hotspot.ssid() + "，正在获取 IP…");
+                emitLog(listener, "★ 系统已授权连接热点 " + hotspot.ssid() + "，正在解析独占 Network 的本机/网关 IPv4…");
+                LinkProperties lp = cm.getLinkProperties(network);
+                if (lp != null) {
+                    Inet4Address local = firstUsableIpv4(lp);
+                    if (local != null) {
+                        connectedProps.set(lp);
+                        connectedLocal.set(local);
+                        readyLatch.countDown();
+                    }
+                }
+                availableLatch.countDown();
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+                if (connectedLocal.get() == null && linkProperties != null) {
+                    Inet4Address local = firstUsableIpv4(linkProperties);
+                    if (local != null) {
+                        connectedNetwork.compareAndSet(null, network);
+                        connectedProps.set(linkProperties);
+                        connectedLocal.set(local);
+                        availableLatch.countDown();
+                        readyLatch.countDown();
+                    }
+                }
+            }
+
+            @Override
+            public void onUnavailable() {
+                errorReason.compareAndSet(null,
+                        "系统未能连接到热点 " + hotspot.ssid()
+                                + "（可能用户取消、热点未开启、隐藏网络开关不匹配、密码错误或 "
+                                + (effectiveTimeoutMs / 1000L) + " 秒超时）");
+                availableLatch.countDown();
+                readyLatch.countDown();
+            }
+
+            @Override
+            public void onLost(Network network) {
+                if (readyLatch.getCount() > 0) {
+                    errorReason.compareAndSet(null, "热点 " + hotspot.ssid() + " 在完成 IP 分配前断开");
+                    availableLatch.countDown();
+                    readyLatch.countDown();
+                } else {
+                    emitLog(listener, "热点 " + hotspot.ssid() + " 独占网络连接已断开 (onLost)");
+                    try {
+                        Network bound = cm.getBoundNetworkForProcess();
+                        if (bound != null && bound.equals(network)) {
+                            cm.bindProcessToNetwork(null);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        };
+
+        Runnable releaseAction = () -> {
+            if (released.compareAndSet(false, true)) {
+                try {
+                    Network bound = cm.getBoundNetworkForProcess();
+                    Network owned = connectedNetwork.get();
+                    if (bound != null && (owned == null || bound.equals(owned))) {
+                        cm.bindProcessToNetwork(null);
+                    }
+                } catch (Exception ignored) {
+                }
+                try {
+                    cm.unregisterNetworkCallback(callback);
+                    emitLog(listener, "已释放热点直连系统请求（unregisterNetworkCallback）");
+                } catch (Exception ignored) {
+                }
+            }
+        };
+
+        try {
+            cm.requestNetwork(request, callback, (int) Math.min(effectiveTimeoutMs, Integer.MAX_VALUE));
+
+            boolean availableDone = availableLatch.await(effectiveTimeoutMs + 2_000L, TimeUnit.MILLISECONDS);
+            String failed = errorReason.get();
+            if (failed != null) {
+                throw new IOException(failed);
+            }
+            Network net = connectedNetwork.get();
+            if (!availableDone || net == null) {
+                throw new IOException("等待系统连接热点 " + hotspot.ssid() + " 超时（"
+                        + (effectiveTimeoutMs / 1000L) + " 秒），请确认仪表热点已开启并在弹窗点击连接");
+            }
+
+            if (connectedLocal.get() == null) {
+                readyLatch.await(LINK_PROPERTIES_WAIT_MS, TimeUnit.MILLISECONDS);
+            }
+            String afterWaitFailed = errorReason.get();
+            if (afterWaitFailed != null) {
+                throw new IOException(afterWaitFailed);
+            }
+
+            LinkProperties props = connectedProps.get();
+            Inet4Address local = connectedLocal.get();
+            if (local == null) {
+                props = cm.getLinkProperties(net);
+                if (props != null) {
+                    local = firstUsableIpv4(props);
+                }
+            }
+            if (local == null) {
+                throw new IOException("已连上热点 " + hotspot.ssid() + "，但未获取到有效本机 IPv4（DHCP 超时）");
+            }
+
+            Inet4Address gateway = props != null ? defaultIpv4Gateway(props, local) : null;
+            TargetSelection selected = resolveTargetIpv4(local, gateway, trimmedManual);
+            String iface = props != null && props.getInterfaceName() != null ? props.getInterfaceName() : "";
+
+            try {
+                cm.bindProcessToNetwork(net);
+            } catch (Exception ignored) {
+            }
+
+            String derivedGw = deriveGateway(local.getHostAddress());
+            emitLog(listener, "★ 已获取独占热点路由：本机 " + local.getHostAddress()
+                    + (iface.isEmpty() ? "" : "（" + iface + "）")
+                    + "，网关=" + (gateway != null ? gateway.getHostAddress() : (derivedGw == null ? "-" : derivedGw))
+                    + "，目标=" + selected.address().getHostAddress()
+                    + (selected.manual() ? "（手动 IP）" : "（自动网关 .1）"));
+
+            return new WifiLanRoute(local, selected.address(), net, iface, selected.manual(), new NetworkLease(releaseAction), false);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            releaseAction.run();
+            throw new IOException("连接热点 " + hotspot.ssid() + " 已被取消", e);
+        } catch (IOException e) {
+            releaseAction.run();
+            throw e;
+        } catch (SecurityException e) {
+            releaseAction.run();
+            throw new IOException("系统拒绝发起热点连接请求（缺少网络权限或策略限制）：" + e.getMessage(), e);
+        } catch (RuntimeException e) {
+            releaseAction.run();
+            throw new IOException("发起热点连接请求失败：" + e.getMessage(), e);
+        }
+    }
+
+    /** Pure JVM-testable target IPv4 selector shared by both active Wi-Fi and specifier routes. */
+    public static TargetSelection resolveTargetIpv4(
+            Inet4Address localAddress,
+            Inet4Address dhcpGateway,
+            String manualTargetIp) throws IOException {
+        Objects.requireNonNull(localAddress, "localAddress");
+        String trimmedManual = manualTargetIp == null ? "" : manualTargetIp.trim();
+        if (!trimmedManual.isEmpty()) {
+            return new TargetSelection(validateTargetIpv4(trimmedManual, localAddress), true);
+        }
+        if (dhcpGateway != null && !dhcpGateway.equals(localAddress)) {
+            return new TargetSelection(dhcpGateway, false);
+        }
+        Inet4Address derived = deriveGateway(localAddress);
+        if (derived == null || derived.equals(localAddress)) {
+            throw new IOException("无法从本机地址 " + localAddress.getHostAddress() + " 推算仪表默认网关，请手动填写仪表 IP");
+        }
+        return new TargetSelection(derived, false);
+    }
+
+    private static void emitLog(ConnectListener listener, String message) {
+        if (listener != null) {
+            listener.onLog(message);
+        }
+    }
+
+    private static void emitStatus(ConnectListener listener, String status) {
+        if (listener != null) {
+            listener.onStatus(status);
+        }
     }
 
     /** Creates a TCP client socket bound to the Wi-Fi {@link Network} and local IPv4 address. */
@@ -329,12 +750,15 @@ public final class WifiLanRoute {
 
     @Override
     public String toString() {
+        String mode = p2pRoute
+                ? (network != null ? " (P2P Network)" : " (P2P LocalBind)")
+                : (network != null ? " (WiFi Network)" : " (Direct)");
         return "WifiLanRoute{"
                 + (interfaceName.isEmpty() ? "" : interfaceName + " ")
                 + localAddress.getHostAddress()
                 + " -> "
                 + remoteAddress.getHostAddress()
-                + (network != null ? " (WiFi Network)" : " (Direct)")
+                + mode
                 + "}";
     }
 }

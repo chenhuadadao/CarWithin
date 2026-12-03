@@ -12,6 +12,12 @@ public record Target(String name, String mac) {
         return name.equals(deviceName) && mac.equalsIgnoreCase(address);
     }
     public boolean matchesOwner(String deviceName, String networkName, String address) {
-        return mac.equalsIgnoreCase(address) && (name.equals(deviceName) || name.equals(networkName));
+        if (!mac.equalsIgnoreCase(address)) return false;
+        if (name.equals(deviceName) || name.equals(networkName)) return true;
+        return networkName != null
+                && networkName.length() == name.length() + 10
+                && networkName.startsWith("DIRECT-")
+                && networkName.charAt(9) == '-'
+                && networkName.endsWith(name);
     }
 }

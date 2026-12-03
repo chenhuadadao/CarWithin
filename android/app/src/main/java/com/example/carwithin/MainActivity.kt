@@ -2,6 +2,8 @@ package com.example.carwithin
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -89,12 +91,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
@@ -105,9 +110,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color as UiColor
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -126,12 +133,15 @@ class MainActivity : ComponentActivity() {
             projection = null
         }
     }
+    private var pendingNwgStartAfterPermission = false
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val startNwg = pendingNwgStartAfterPermission
+        pendingNwgStartAfterPermission = false
         if (hasWifiPermission()) {
             wifiPermissionDenied = false
-            projection?.scan()
+            if (startNwg) projection?.startNwgTestPattern() else projection?.scan()
         } else {
-            projection?.record("请授予附近 Wi-Fi 设备或精确位置权限，然后重新扫描")
+            projection?.recordP2pPermissionDenied(missingWifiPermissionLabels())
             wifiPermissionDenied = true
         }
     }
@@ -209,7 +219,7 @@ class MainActivity : ComponentActivity() {
         val service = projection
         val state = service?.state?.collectAsState()?.value ?: ProjectionState()
         val pageState = rememberSaveableStateHolder()
-        val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting
+        val idle = service != null && !state.carLifeRunning && !state.outputRunning && !state.connecting && !state.nwgRunning
         fun check(manual: Boolean) {
             if (checking) return
             checking = true
@@ -218,7 +228,7 @@ class MainActivity : ComponentActivity() {
                     val update = AndroidUpdates.inspect()
                     AndroidUpdates.markChecked(this@MainActivity, true)
                     val current = projection?.state?.value
-                    val stillIdle = current != null && !current.carLifeRunning && !current.outputRunning && !current.connecting
+                    val stillIdle = current != null && !current.carLifeRunning && !current.outputRunning && !current.connecting && !current.nwgRunning
                     if (manual || (resumed && stillIdle && automatic && update != null &&
                             update.build > BuildConfig.VERSION_CODE && update.minSdk <= Build.VERSION.SDK_INT)) {
                         val title = when {
@@ -594,18 +604,32 @@ class MainActivity : ComponentActivity() {
                 }
                 Text(
                     when {
+                        state.model.usesWifiLanPxc && state.nwgRunning -> state.nwgStatus
+                        state.model.usesWifiLanPxc -> "已选 ${state.model.title}（Wi-Fi Direct P2P + 亿连 PXC）。仪表开启投屏后，进入联调面板即可自动 P2P 直连并推测试图，无需打开 Car+。"
                         state.connecting -> "连接期间请保持仪表在投屏页面。"
                         state.connected -> state.output
                         else -> "让仪表进入投屏模式，再到连接设置扫描并选择仪表。"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Text(state.connection, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    if (state.model.usesWifiLanPxc) {
+                        when {
+                            state.nwgNegotiatedSize.isNotEmpty() ->
+                                "协商分辨率 ${state.nwgNegotiatedSize} · 0x72 拉帧 ${state.nwgPullCount}"
+                            state.connected && state.p2pLocalIp.isNotEmpty() ->
+                                "${state.connection}（${state.p2pInterface} ${state.p2pLocalIp} → ${state.p2pRemoteIp}）"
+                            else -> state.nwgStatus
+                        }
+                    } else state.connection,
+                    color = colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 FilledTonalButton(onClick = showOutput, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     colors = ButtonDefaults.filledTonalButtonColors(
                         containerColor = colors.primaryContainer, contentColor = colors.primary,
                     )) {
-                    Text("连接设置")
+                    Text(if (state.model.usesWifiLanPxc) "打开 NWG150 联调面板" else "连接设置")
                 }
             }
         }
@@ -616,7 +640,7 @@ class MainActivity : ComponentActivity() {
         var expanded by remember { mutableStateOf(false) }
         Box {
             Setting(Icons.Outlined.Share, Indigo, "当前输出", state.model.title,
-                enabled = !state.connected && !state.connecting, selector = true) { expanded = true }
+                enabled = !state.connected && !state.connecting && !state.nwgRunning, selector = true) { expanded = true }
             DropdownMenu(expanded, { expanded = false }) {
                 InstrumentModel.entries.forEach { model ->
                     DropdownMenuItem(text = { Text(model.title) }, onClick = {
@@ -630,6 +654,13 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Output(service: ProjectionService, state: ProjectionState) {
+        if (state.model.usesWifiLanPxc) {
+            Group("输出设置") {
+                ModelSelector(service, state)
+            }
+            Nwg150DebugPanel(service, state)
+            return
+        }
         var editingArea by remember(state.model) { mutableStateOf(false) }
         Group("输出设置") {
             ModelSelector(service, state)
@@ -641,7 +672,7 @@ class MainActivity : ComponentActivity() {
                 Rule()
                 Setting(Icons.Outlined.Search, Blue, "扫描仪表", onClick = ::scan)
                 if (wifiPermissionDenied) {
-                    Text("请在应用权限中允许附近 Wi-Fi 设备或精确位置，然后重新扫描。",
+                    Text("请在应用权限中允许附近 Wi-Fi 设备与精确位置，然后重新扫描。",
                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                         color = MaterialTheme.colorScheme.error)
                     TextButton(onClick = {
@@ -683,6 +714,282 @@ class MainActivity : ComponentActivity() {
                 editingArea = false
             }
         }
+    }
+
+    @Composable
+    private fun Nwg150DebugPanel(service: ProjectionService, state: ProjectionState) {
+        val colors = MaterialTheme.colorScheme
+        val logScroll = rememberScrollState()
+        val matchingPeers = state.peers
+            .filter { DeviceCatalog.nwg150Candidate(it.deviceName, state.nwgP2pPrefix) }
+            .sortedBy { it.deviceName.orEmpty() }
+        LaunchedEffect(state.nwgLogs.size) {
+            if (state.nwgLogs.isNotEmpty()) {
+                logScroll.scrollTo(logScroll.maxValue)
+            }
+        }
+        Group("Wi-Fi Direct (P2P) 直连") {
+            Setting(
+                Icons.Outlined.CheckCircle,
+                Blue,
+                state.connection,
+                detail = if (state.connected && state.p2pInterface.isNotEmpty()) {
+                    "${state.p2pInterface} · ${state.p2pRemoteIp}"
+                } else null,
+            )
+            if (state.connected && state.p2pLocalIp.isNotEmpty()) {
+                Surface(
+                    color = colors.secondaryContainer.copy(alpha = 0.65f),
+                    contentColor = colors.onSecondaryContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        "接口 ${state.p2pInterface}  ·  本机 ${state.p2pLocalIp} → 仪表 ${state.p2pRemoteIp}  ·  " +
+                            if (state.p2pNetworkBound) "P2P Network" else "本地 IP 直绑",
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+            Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
+                OutlinedTextField(
+                    value = state.nwgP2pPrefix,
+                    onValueChange = service::updateNwgP2pPrefix,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !state.connected && !state.connecting && !state.nwgRunning,
+                    singleLine = true,
+                    label = { Text("目标设备前缀 / 名称") },
+                    placeholder = { Text(DeviceCatalog.DEFAULT_NWG150_PREFIX) },
+                    supportingText = { Text("默认匹配 NWG150- 前缀（免密码 WPS PBC / Client 模式，仪表 GO 固定 192.168.49.1）") },
+                )
+            }
+            if (!state.connected && !state.connecting) {
+                Rule()
+                Setting(Icons.Outlined.Search, Blue, "扫描 P2P 仪表", onClick = ::scan)
+                if (wifiPermissionDenied) {
+                    Text(
+                        "请在应用权限中允许附近 Wi-Fi 设备与精确位置，然后重新扫描。",
+                        Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        color = colors.error,
+                    )
+                    TextButton(
+                        onClick = {
+                            open("package:$packageName", android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) { Text("打开应用权限设置") }
+                }
+                matchingPeers.forEach { device ->
+                    Rule()
+                    Setting(
+                        ImageVector.vectorResource(R.drawable.ic_output_screen),
+                        Indigo,
+                        device.deviceName.orEmpty(),
+                        device.deviceAddress.orEmpty(),
+                    ) {
+                        service.connect(device)
+                    }
+                }
+            }
+            if (state.connected || state.connecting) {
+                Rule()
+                Setting(Icons.Outlined.Close, Red, "断开 P2P", onClick = service::disconnect)
+            }
+        }
+
+        Group("NWG150 联调面板") {
+            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Surface(
+                    color = if (state.nwgStatus.contains("失败") || state.nwgStatus.contains("中断") || state.nwgStatus.contains("超时") || state.nwgStatus.contains("未完成")) {
+                        colors.errorContainer
+                    } else colors.primaryContainer,
+                    contentColor = if (state.nwgStatus.contains("失败") || state.nwgStatus.contains("中断") || state.nwgStatus.contains("超时") || state.nwgStatus.contains("未完成")) {
+                        colors.onErrorContainer
+                    } else colors.onPrimaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(state.nwgStatus, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        if (state.nwgNegotiatedSize.isNotEmpty() || state.nwgPullCount > 0L || state.nwgRunning) {
+                            Text(
+                                "协商尺寸：${state.nwgNegotiatedSize.ifEmpty { "等待 0x10" }}  ·  0x72 拉帧：${state.nwgPullCount}  ·  已发：${state.nwgFramesSent} 帧",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "协议模板（默认对齐五羊本田官方 NWG150）",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.onSurfaceVariant,
+                    )
+                    PxcTestPatternSession.Preset.entries.forEach { preset ->
+                        val selected = state.nwgPreset == preset
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !state.nwgRunning) { service.selectNwgPreset(preset) }
+                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = { service.selectNwgPreset(preset) },
+                                enabled = !state.nwgRunning,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    preset.title(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (state.nwgRunning) colors.onSurfaceVariant else colors.onSurface,
+                                )
+                                Text(
+                                    preset.summary(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = state.nwgPackageName,
+                    onValueChange = service::updateNwgPackageName,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !state.nwgRunning,
+                    singleLine = true,
+                    label = { Text("packageName 覆盖") },
+                    placeholder = { Text(state.nwgPreset.defaultPackageName()) },
+                    supportingText = { Text("默认 com.whmapp.wuyang.honda，切换模板自动填充默认值，可现场手改") },
+                )
+
+                Button(
+                    onClick = {
+                        if (state.nwgRunning) service.stopNwgTestPattern()
+                        else startNwgWithPermission()
+                    },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                    shape = RoundedCornerShape(15.dp),
+                    colors = if (state.nwgRunning) {
+                        ButtonDefaults.buttonColors(containerColor = Red, contentColor = UiColor.White)
+                    } else ButtonDefaults.buttonColors(),
+                ) {
+                    Icon(
+                        if (state.nwgRunning) ImageVector.vectorResource(R.drawable.ic_stop_screen)
+                        else Icons.Outlined.PlayArrow,
+                        contentDescription = null,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        when {
+                            state.nwgRunning -> "停止测试图推流"
+                            state.connected -> "启动测试图推流（直推 TestPattern）"
+                            else -> "启动测试图推流（自动 P2P 直连 + TestPattern）"
+                        },
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+
+        Group("实时诊断日志") {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        "共 ${state.nwgLogs.size} 条 · 0x72 拉帧 ${state.nwgPullCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = service::clearNwgLogs,
+                            enabled = state.nwgLogs.isNotEmpty(),
+                        ) { Text("清空") }
+                        FilledTonalButton(
+                            onClick = { copyNwgLogs(state) },
+                            enabled = state.nwgLogs.isNotEmpty(),
+                        ) { Text("复制日志") }
+                    }
+                }
+                Surface(
+                    color = colors.surfaceVariant.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().height(260.dp),
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .verticalScroll(logScroll)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (state.nwgLogs.isEmpty()) {
+                            Text(
+                                "开启仪表投屏后可直接点上方「启动测试图推流」（或先手动扫描并点击 NWG150 设备），此处将实时显示 P2P 建链、p2p0 地址、192.168.49.1:10930 探测、10922(×2)/10921/10920 反连、RSA 鉴权、0x10 真实分辨率/FPS 与 0x72 累计拉帧数。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                        } else {
+                            state.nwgLogs.forEach { line ->
+                                val highlight = line.contains("★★★") || line.contains("★")
+                                val isError = line.contains("✗") || line.contains("失败") || line.contains("超时") || line.contains("中断")
+                                Text(
+                                    text = line,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    fontWeight = if (highlight) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = when {
+                                        isError -> colors.error
+                                        highlight -> colors.primary
+                                        else -> colors.onSurface
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Text(
+            "提示：NWG150 采用 Wi-Fi Direct (P2P) 免密直连，无需在系统 Wi-Fi 列表中手动连接热点，也无需打开 OPPO Car+。",
+            modifier = Modifier.padding(horizontal = 8.dp),
+            color = colors.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+
+    private fun copyNwgLogs(state: ProjectionState) {
+        val p2pRouteInfo = if (state.connected && state.p2pLocalIp.isNotEmpty()) {
+            "${state.p2pInterface} ${state.p2pLocalIp} → ${state.p2pRemoteIp} (${if (state.p2pNetworkBound) "P2P Network" else "本地 IP 直绑"})"
+        } else {
+            state.connection
+        }
+        val header = buildString {
+            appendLine("=== CarWithin NWG150 P2P+PXC 诊断日志 ===")
+            appendLine("设备：${Build.BRAND} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})")
+            appendLine("P2P 前缀：${state.nwgP2pPrefix.ifBlank { DeviceCatalog.DEFAULT_NWG150_PREFIX }} | P2P 状态：$p2pRouteInfo")
+            appendLine("模板：${state.nwgPreset.title()} | package：${state.nwgPackageName}")
+            appendLine("协商尺寸：${state.nwgNegotiatedSize.ifBlank { "-" }} | 0x72 拉帧：${state.nwgPullCount} | 已发帧：${state.nwgFramesSent}")
+            appendLine("状态：${state.nwgStatus}")
+            appendLine("-------------------------------------")
+        }
+        val text = header + state.nwgLogs.joinToString("\n")
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(ClipData.newPlainText("CarWithin NWG150 日志", text))
+        android.widget.Toast.makeText(this, "已复制 ${state.nwgLogs.size} 条诊断日志", android.widget.Toast.LENGTH_SHORT).show()
     }
 
     @Composable
@@ -732,20 +1039,58 @@ class MainActivity : ComponentActivity() {
     }
 
 
+    private fun requiredWifiPermissions(): Array<String> =
+        if (Build.VERSION.SDK_INT >= 33) {
+            arrayOf(
+                Manifest.permission.NEARBY_WIFI_DEVICES,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            )
+        }
+
     private fun hasWifiPermission(): Boolean {
-        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
-        else Manifest.permission.ACCESS_FINE_LOCATION
-        return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+        val hasFine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        return if (Build.VERSION.SDK_INT >= 33) {
+            checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED && hasFine
+        } else {
+            hasFine
+        }
+    }
+
+    private fun missingWifiPermissionLabels(): List<String> = buildList {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED
+        ) {
+            add("附近 Wi-Fi 设备(NEARBY_WIFI_DEVICES)")
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            add("精确位置(ACCESS_FINE_LOCATION)")
+        }
     }
 
     private fun scan() {
+        pendingNwgStartAfterPermission = false
         if (hasWifiPermission()) {
             wifiPermissionDenied = false
             projection?.scan()
-        } else permissions.launch(
-            if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
-            else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-        )
+        } else {
+            permissions.launch(requiredWifiPermissions())
+        }
+    }
+
+    private fun startNwgWithPermission() {
+        if (hasWifiPermission()) {
+            wifiPermissionDenied = false
+            projection?.startNwgTestPattern()
+        } else {
+            pendingNwgStartAfterPermission = true
+            permissions.launch(requiredWifiPermissions())
+        }
     }
 
     override fun onDestroy() {

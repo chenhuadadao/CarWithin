@@ -134,6 +134,32 @@ public final class PxcConfig {
         return new Builder();
     }
 
+    /** Wuyang-Honda NWG150 (2025) preset aligned with real-car bugreport evidence. */
+    public static PxcConfig wuyangNwg150() {
+        return builder()
+                .dashboardName("五羊本田 NWG150")
+                .packageName("com.whmapp.wuyang.honda")
+                .versionCode(200)
+                .appVersionFingerprint("2.0.0")
+                .rsaKeyBits(2048)
+                .discoverEasyConnMdns(true)
+                .useWakeProbe(true)
+                .echoControlIdentifier(false)
+                .echoSupportFunction(true)
+                .includeSupportFunctionEx(true)
+                .ackCheckSnRequest(true)
+                .serialResultClientSet("easy_conn")
+                .sendSwitchFront(true)
+                .replyGenericEvenCommands(true)
+                .replyChannelAuth0x103b0(true)
+                .encoderReplyMode(EncoderReplyMode.FOLLOW_INSTRUMENT)
+                .extensionFlagMode(ExtensionFlagMode.CONDITIONAL_NON_ZERO)
+                .fallbackFps(30)
+                .minimumInstrumentFps(10)
+                .respondToEveryPullWithEmptyFrame(false)
+                .build();
+    }
+
     /** Standard EasyConn / CFMOTO PXC preset (matches iOS {@code Variant.standard}). */
     public static PxcConfig standard(String packageName) {
         return builder()

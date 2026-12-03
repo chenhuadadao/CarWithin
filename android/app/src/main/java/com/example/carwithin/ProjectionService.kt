@@ -19,6 +19,8 @@ import com.example.carwithin.vendor.media.H264Decoder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
 
 internal data class ProjectionState(
@@ -36,6 +38,23 @@ internal data class ProjectionState(
     val fps: Int = 20,
     val model: InstrumentModel = InstrumentModel.NINEBOT_FIVE,
     val logs: List<String> = emptyList(),
+    val p2pInterface: String = "",
+    val p2pLocalIp: String = "",
+    val p2pRemoteIp: String = "",
+    val p2pNetworkBound: Boolean = false,
+    val nwgP2pPrefix: String = DeviceCatalog.DEFAULT_NWG150_PREFIX,
+    val nwgWifiSsid: String = ProjectionService.DEFAULT_NWG_WIFI_SSID,
+    val nwgWifiPassword: String = "",
+    val nwgWifiHidden: Boolean = true,
+    val nwgTargetIp: String = "",
+    val nwgPreset: PxcTestPatternSession.Preset = PxcTestPatternSession.Preset.WUYANG_NWG150,
+    val nwgPackageName: String = PxcTestPatternSession.Preset.WUYANG_NWG150.defaultPackageName(),
+    val nwgRunning: Boolean = false,
+    val nwgStatus: String = "待机 · 开启仪表后点击启动，将自动 P2P 直连 NWG150 并推测试图",
+    val nwgNegotiatedSize: String = "",
+    val nwgPullCount: Long = 0L,
+    val nwgFramesSent: Int = 0,
+    val nwgLogs: List<String> = emptyList(),
 )
 
 class ProjectionService : Service() {
@@ -46,6 +65,7 @@ class ProjectionService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val receiver = Executors.newSingleThreadExecutor()
     private val sender = Executors.newSingleThreadExecutor()
+    private val pxcExecutor = Executors.newSingleThreadExecutor()
     private val mutableState = MutableStateFlow(ProjectionState())
     internal val state = mutableState.asStateFlow()
     private val preview = VideoPreview()
@@ -56,6 +76,11 @@ class ProjectionService : Service() {
     private var route: P2pController.Route? = null
     private var source: CarLifeSession? = null
     private var output: InstrumentOutput? = null
+    private var pxcSession: PxcTestPatternSession? = null
+    private var nwgAwaitingP2p = false
+    private var nwgP2pScanTimeout: Runnable? = null
+    private var nwgP2pRetry1: Runnable? = null
+    private var nwgP2pRetry2: Runnable? = null
     private var foreground = false
     private var autoOutput = false
     private var needsVehicleNavigation = false
@@ -68,23 +93,89 @@ class ProjectionService : Service() {
         super.onCreate()
 
         val savedModel = InstrumentModel.entries.find { it.name == settings.getString("model", null) }
+        val savedPreset = PxcTestPatternSession.Preset.entries.find { it.name == settings.getString("nwg_preset", null) }
+            ?: PxcTestPatternSession.Preset.WUYANG_NWG150
+        val savedNwgP2pPrefix = settings.getString("nwg_p2p_prefix", DeviceCatalog.DEFAULT_NWG150_PREFIX)
+            ?: DeviceCatalog.DEFAULT_NWG150_PREFIX
+        val savedNwgSsid = settings.getString("nwg_wifi_ssid", DEFAULT_NWG_WIFI_SSID) ?: ""
+        val savedNwgPassword = settings.getString("nwg_wifi_password", "") ?: ""
+        val savedNwgHidden = settings.getBoolean("nwg_wifi_hidden", true)
+        val savedNwgIp = settings.getString("nwg_target_ip", "") ?: ""
+        val savedNwgPkg = settings.getString("nwg_package_name", null) ?: savedPreset.defaultPackageName()
         mutableState.update {
-            it.copy(fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
-                model = savedModel ?: it.model)
+            it.copy(
+                fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
+                model = savedModel ?: it.model,
+                nwgP2pPrefix = savedNwgP2pPrefix,
+                nwgWifiSsid = savedNwgSsid,
+                nwgWifiPassword = savedNwgPassword,
+                nwgWifiHidden = savedNwgHidden,
+                nwgTargetIp = savedNwgIp,
+                nwgPreset = savedPreset,
+                nwgPackageName = savedNwgPkg,
+            )
         }
         vehicleBle = NinebotVehicleBle(this, ::record, ::vehicleNavigationChanged)
         p2p = P2pController(this, object : P2pController.Listener {
-            override fun log(message: String) = record(message)
-            override fun peers(peers: List<WifiP2pDevice>) = mutableState.update { it.copy(peers = peers) }
+            override fun log(message: String) {
+                record(message)
+                if (state.value.model == InstrumentModel.NWG150_PXC) {
+                    recordNwg("[P2P] $message")
+                    if (nwgAwaitingP2p && route == null && !state.value.connecting &&
+                        (message.contains("权限缺失") || message.contains("不可用"))
+                    ) {
+                        cancelNwgP2pWait()
+                        mutableState.update { it.copy(nwgRunning = false, nwgStatus = "P2P 无法启动：$message") }
+                        releaseForegroundIfIdle()
+                    }
+                }
+            }
+
+            override fun peers(peers: List<WifiP2pDevice>) {
+                mutableState.update { it.copy(peers = peers) }
+                if (state.value.model == InstrumentModel.NWG150_PXC
+                    && nwgAwaitingP2p
+                    && route == null
+                    && !state.value.connecting
+                    && pxcSession == null
+                ) {
+                    pickMatchingNwgPeer(peers, state.value.nwgP2pPrefix)?.let { peer ->
+                        connectNwgP2pPeer(peer)
+                    }
+                }
+            }
+
             override fun route(next: P2pController.Route?) {
-                if (next != route) stopOutput()
+                val changed = next != route
+                if (changed) {
+                    stopOutput()
+                    if (pxcSession != null) {
+                        val active = pxcSession
+                        pxcSession = null
+                        active?.stop()
+                        recordNwg("P2P 链路已断开或切换，已停止 PXC 测试图推流")
+                        mutableState.update {
+                            it.copy(
+                                nwgRunning = false,
+                                nwgStatus = if (next == null) "P2P 链路已断开，PXC 推流已停止" else "P2P 链路已切换",
+                            )
+                        }
+                        releaseForegroundIfIdle()
+                    }
+                }
                 route = next
-                mutableState.update { it.copy(
-                    connected = next != null,
-                    connecting = false,
-                    connection = next?.let { "已连接 " + it.target().name() } ?: it.connection,
-                    output = if (next == null && autoOutput) "等待连接仪表" else it.output,
-                ) }
+                mutableState.update {
+                    it.copy(
+                        connected = next != null,
+                        connecting = false,
+                        connection = next?.let { r -> "已连接 " + r.target().name() } ?: it.connection,
+                        p2pInterface = next?.iface().orEmpty(),
+                        p2pLocalIp = next?.local()?.hostAddress.orEmpty(),
+                        p2pRemoteIp = next?.remote()?.hostAddress.orEmpty(),
+                        p2pNetworkBound = next?.network() != null,
+                        output = if (next == null && autoOutput) "等待连接仪表" else it.output,
+                    )
+                }
                 if (next != null) {
                     val key = state.value.model.name
                     settings.edit().putString("target_name_" + key, next.target().name())
@@ -94,10 +185,45 @@ class ProjectionService : Service() {
                     }
                     pendingVehicleTarget = null
                     if (autoOutput) startOutput(false)
+                    if (state.value.model == InstrumentModel.NWG150_PXC) {
+                        recordNwg(
+                            "★★★ P2P 通道已就绪：${next.target().name()} (${next.target().mac()}) | " +
+                                "${next.iface()} ${next.local().hostAddress} → ${next.remote().hostAddress} | " +
+                                (if (next.network() != null) "P2P Network" else "本地 IP 直绑") + " ★★★",
+                        )
+                        if (nwgAwaitingP2p) {
+                            cancelNwgP2pWait()
+                            launchNwgPxcOnRoute(next)
+                        }
+                    }
                 }
             }
+
             override fun connectionStatus(message: String, connecting: Boolean) {
+                val wasConnecting = state.value.connecting
                 mutableState.update { it.copy(connection = message, connecting = connecting) }
+                if (state.value.model == InstrumentModel.NWG150_PXC && nwgAwaitingP2p) {
+                    val isTerminalFailure = !connecting && route == null && (
+                        wasConnecting
+                            || message.contains("失败")
+                            || message.contains("超时")
+                            || message.contains("未找到")
+                            || message.contains("不符")
+                            || message.contains("已断开")
+                            || message.contains("请开启 Wi-Fi")
+                            || message.contains("已有其他")
+                            || message.contains("不可用")
+                            || message.contains("已关闭")
+                        )
+                    if (isTerminalFailure) {
+                        cancelNwgP2pWait()
+                        recordNwg("✗ P2P 直连中止：$message")
+                        mutableState.update { it.copy(nwgRunning = false, nwgStatus = "P2P 连接未完成：$message") }
+                        releaseForegroundIfIdle()
+                    } else if (connecting || !message.contains("请选择")) {
+                        mutableState.update { it.copy(nwgStatus = message) }
+                    }
+                }
             }
         })
         val notifications = getSystemService(NotificationManager::class.java)
@@ -108,22 +234,25 @@ class ProjectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
+            stopNwgTestPattern()
             stopOutput()
             stopCarLife()
         }
         return START_NOT_STICKY
     }
 
-    internal fun scan() = p2p.scan()
+    internal fun scan() {
+        p2p.scan()
+    }
 
     internal fun selectModel(model: InstrumentModel) {
-        if (state.value.connecting || route != null || needsVehicleNavigation) return
+        if (state.value.connecting || route != null || needsVehicleNavigation || pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
         mutableState.update { it.copy(model = model) }
         settings.edit().putString("model", model.name).apply()
     }
 
     internal fun connect(device: WifiP2pDevice) {
-        if (!state.value.model.matches(device.deviceName)) return
+        if (!state.value.model.matches(device.deviceName, state.value.nwgP2pPrefix)) return
         runCatching { Target(device.deviceName.orEmpty(), device.deviceAddress.orEmpty()) }
             .onSuccess {
                 if (needsVehicleNavigation && vehicleNavigationReady) pendingVehicleTarget = it
@@ -132,7 +261,19 @@ class ProjectionService : Service() {
             .onFailure { record("设备缺少完整名称或地址") }
     }
 
-    internal fun disconnect() = p2p.disconnect()
+    internal fun disconnect() {
+        val hadNwg = nwgAwaitingP2p || pxcSession != null
+        cancelNwgP2pWait()
+        val session = pxcSession
+        pxcSession = null
+        session?.stop()
+        if (hadNwg) {
+            recordNwg("已手动断开 P2P 并停止测试图推流")
+            mutableState.update { it.copy(nwgRunning = false, nwgStatus = "已断开 P2P") }
+            releaseForegroundIfIdle()
+        }
+        p2p.disconnect()
+    }
 
     private fun vehicleTargetKey(): String? = vehicleBle.state.value.saved?.let {
         "vehicle_route_${it.address}_${state.value.model.name}"
@@ -215,6 +356,7 @@ class ProjectionService : Service() {
     }
 
     private fun prepareInstrument(canReconnect: Boolean) {
+        if (state.value.model.usesWifiLanPxc) return
         val vehicleTarget = if (needsVehicleNavigation) pairedVehicleTarget() else null
         if (route != null && (!needsVehicleNavigation || route?.target() == vehicleTarget)) {
             startOutput(false)
@@ -261,6 +403,7 @@ class ProjectionService : Service() {
     }
 
     internal fun startOutput(testPattern: Boolean) {
+        if (state.value.model.usesWifiLanPxc) return
         val target = route ?: return
         if (needsVehicleNavigation && (!vehicleNavigationReady || target.target() != pairedVehicleTarget())) return
         if ((!testPattern && source == null) || output != null) return
@@ -358,10 +501,287 @@ class ProjectionService : Service() {
         return session.link.touch(action, (x * width).toInt(), (y * height).toInt())
     }
 
+    internal fun updateNwgP2pPrefix(prefix: String) {
+        if (state.value.connected || state.value.connecting || pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
+        mutableState.update { it.copy(nwgP2pPrefix = prefix) }
+        settings.edit().putString("nwg_p2p_prefix", prefix).apply()
+    }
+
+    internal fun updateNwgWifiSsid(ssid: String) {
+        if (pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
+        mutableState.update { it.copy(nwgWifiSsid = ssid) }
+        settings.edit().putString("nwg_wifi_ssid", ssid).apply()
+    }
+
+    internal fun updateNwgWifiPassword(password: String) {
+        if (pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
+        mutableState.update { it.copy(nwgWifiPassword = password) }
+        settings.edit().putString("nwg_wifi_password", password).apply()
+    }
+
+    internal fun updateNwgWifiHidden(hidden: Boolean) {
+        if (pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
+        mutableState.update { it.copy(nwgWifiHidden = hidden) }
+        settings.edit().putBoolean("nwg_wifi_hidden", hidden).apply()
+    }
+
+    internal fun updateNwgTargetIp(ip: String) {
+        if (pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
+        mutableState.update { it.copy(nwgTargetIp = ip) }
+        settings.edit().putString("nwg_target_ip", ip).apply()
+    }
+
+    internal fun selectNwgPreset(preset: PxcTestPatternSession.Preset) {
+        if (pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
+        val defaultPkg = preset.defaultPackageName()
+        mutableState.update { it.copy(nwgPreset = preset, nwgPackageName = defaultPkg) }
+        settings.edit()
+            .putString("nwg_preset", preset.name)
+            .putString("nwg_package_name", defaultPkg)
+            .apply()
+    }
+
+    internal fun updateNwgPackageName(packageName: String) {
+        if (pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning) return
+        mutableState.update { it.copy(nwgPackageName = packageName) }
+        settings.edit().putString("nwg_package_name", packageName).apply()
+    }
+
+    internal fun clearNwgLogs() {
+        mutableState.update { it.copy(nwgLogs = emptyList()) }
+    }
+
+    internal fun startNwgTestPattern() {
+        if (pxcSession != null || nwgAwaitingP2p || state.value.nwgRunning || !state.value.model.usesWifiLanPxc) return
+        keepRunning()
+        val snapshot = state.value
+        val activeRoute = route
+        if (activeRoute != null) {
+            launchNwgPxcOnRoute(activeRoute)
+            return
+        }
+
+        val prefix = snapshot.nwgP2pPrefix.trim().ifEmpty { DeviceCatalog.DEFAULT_NWG150_PREFIX }
+        nwgAwaitingP2p = true
+        mutableState.update {
+            it.copy(
+                nwgRunning = true,
+                nwgStatus = if (snapshot.connecting) snapshot.connection else "正在扫描 P2P 仪表（$prefix）…",
+                nwgNegotiatedSize = "",
+                nwgPullCount = 0L,
+                nwgFramesSent = 0,
+            )
+        }
+        recordNwg(
+            "===== 启动 NWG150 P2P 联调（${snapshot.nwgPreset.title()} | 目标前缀=$prefix | package=${snapshot.nwgPackageName}）=====",
+        )
+        if (snapshot.connecting) {
+            recordNwg("检测到 P2P 正在连接中，等待通道就绪后自动启动 PXC 推流…")
+            return
+        }
+
+        val existingPeer = pickMatchingNwgPeer(snapshot.peers, prefix)
+        if (existingPeer != null) {
+            connectNwgP2pPeer(existingPeer)
+            return
+        }
+
+        scheduleNwgP2pDiscovery(prefix)
+        p2p.scan()
+    }
+
+    private fun pickMatchingNwgPeer(peers: List<WifiP2pDevice>, prefix: String): WifiP2pDevice? {
+        val trimmed = prefix.trim()
+        val candidates = peers.filter {
+            !it.deviceAddress.isNullOrBlank() && DeviceCatalog.nwg150Candidate(it.deviceName, prefix)
+        }
+        if (candidates.isEmpty()) return null
+        if (trimmed.isNotEmpty()) {
+            candidates.firstOrNull { it.deviceName.orEmpty().trim().equals(trimmed, ignoreCase = true) }?.let { return it }
+        }
+        return candidates.minByOrNull { it.deviceName.orEmpty() }
+    }
+
+    private fun connectNwgP2pPeer(peer: WifiP2pDevice) {
+        cancelNwgP2pScanTimers()
+        val name = peer.deviceName.orEmpty()
+        val mac = peer.deviceAddress.orEmpty()
+        runCatching { Target(name, mac) }
+            .onSuccess { target ->
+                recordNwg("发现匹配仪表：${target.name()} (${target.mac()})，正在以 P2P Client (WPS PBC / goIntent=0) 直连…")
+                mutableState.update { it.copy(nwgStatus = "正在 P2P 连接 ${target.name()}，请留意系统提示…") }
+                p2p.connect(target, false)
+            }
+            .onFailure {
+                cancelNwgP2pWait()
+                recordNwg("✗ 发现的 P2P 设备缺少完整名称或 MAC 地址：$name / $mac")
+                mutableState.update { it.copy(nwgRunning = false, nwgStatus = "P2P 设备信息不完整，请重试") }
+                releaseForegroundIfIdle()
+            }
+    }
+
+    private fun scheduleNwgP2pDiscovery(prefix: String) {
+        cancelNwgP2pScanTimers()
+        val retry1 = Runnable {
+            if (nwgAwaitingP2p && route == null && !state.value.connecting) {
+                recordNwg("P2P 二次扫描中（目标 $prefix）…")
+                p2p.scan()
+            }
+        }
+        val retry2 = Runnable {
+            if (nwgAwaitingP2p && route == null && !state.value.connecting) {
+                recordNwg("P2P 三次扫描中（目标 $prefix）…")
+                p2p.scan()
+            }
+        }
+        val timeout = Runnable {
+            if (nwgAwaitingP2p && route == null && !state.value.connecting) {
+                cancelNwgP2pWait()
+                val msg = "未发现匹配「$prefix」的 P2P 仪表（15s 超时），请确认仪表已开机并进入投屏/互联界面"
+                recordNwg("✗ $msg")
+                mutableState.update { it.copy(nwgRunning = false, nwgStatus = msg) }
+                releaseForegroundIfIdle()
+            }
+        }
+        nwgP2pRetry1 = retry1
+        nwgP2pRetry2 = retry2
+        nwgP2pScanTimeout = timeout
+        main.postDelayed(retry1, 4_000L)
+        main.postDelayed(retry2, 9_000L)
+        main.postDelayed(timeout, NWG_P2P_DISCOVERY_TIMEOUT_MS)
+    }
+
+    private fun cancelNwgP2pScanTimers() {
+        nwgP2pRetry1?.let(main::removeCallbacks)
+        nwgP2pRetry2?.let(main::removeCallbacks)
+        nwgP2pScanTimeout?.let(main::removeCallbacks)
+        nwgP2pRetry1 = null
+        nwgP2pRetry2 = null
+        nwgP2pScanTimeout = null
+    }
+
+    private fun cancelNwgP2pWait() {
+        nwgAwaitingP2p = false
+        cancelNwgP2pScanTimers()
+    }
+
+    private fun launchNwgPxcOnRoute(activeRoute: P2pController.Route) {
+        if (pxcSession != null) return
+        val snapshot = state.value
+        mutableState.update {
+            it.copy(
+                nwgRunning = true,
+                nwgStatus = "P2P 已连接 ${activeRoute.target().name()}，正在启动 PXC 握手…",
+                nwgNegotiatedSize = "",
+                nwgPullCount = 0L,
+                nwgFramesSent = 0,
+            )
+        }
+        recordNwg(
+            "===== 启动 NWG150 PXC 推流（${snapshot.nwgPreset.title()} | P2P=${activeRoute.target().name()} | " +
+                "${activeRoute.iface()} ${activeRoute.local().hostAddress} → ${activeRoute.remote().hostAddress}）=====",
+        )
+        lateinit var session: PxcTestPatternSession
+        session = PxcTestPatternSession(
+            this,
+            activeRoute,
+            snapshot.nwgPreset,
+            snapshot.nwgPackageName,
+            object : PxcTestPatternSession.Listener {
+                override fun onLog(message: String) {
+                    main.post { recordNwg(message) }
+                }
+
+                override fun onStatus(status: String) {
+                    main.post {
+                        if (pxcSession === session) {
+                            mutableState.update { it.copy(nwgStatus = status) }
+                        }
+                    }
+                }
+
+                override fun onNegotiated(mediaSize: PxcProtocol.MediaSize) {
+                    main.post {
+                        if (pxcSession === session) {
+                            mutableState.update {
+                                it.copy(nwgNegotiatedSize = "${mediaSize.width()}×${mediaSize.height()} @ ${mediaSize.fps()} FPS")
+                            }
+                        }
+                    }
+                }
+
+                override fun onMetrics(pullCount: Long, framesSent: Int, summary: String) {
+                    main.post {
+                        if (pxcSession === session) {
+                            mutableState.update {
+                                it.copy(nwgPullCount = pullCount, nwgFramesSent = framesSent, nwgStatus = summary)
+                            }
+                        }
+                    }
+                }
+
+                override fun onFinished(reason: String) {
+                    main.post {
+                        if (pxcSession === session) {
+                            pxcSession = null
+                            mutableState.update { it.copy(nwgRunning = false, nwgStatus = reason) }
+                            recordNwg("会话结束：$reason")
+                            releaseForegroundIfIdle()
+                        }
+                    }
+                }
+            },
+        )
+        pxcSession = session
+        pxcExecutor.execute { session.run() }
+    }
+
+    internal fun stopNwgTestPattern() {
+        val wasAwaiting = nwgAwaitingP2p
+        val session = pxcSession
+        if (!wasAwaiting && session == null && !state.value.nwgRunning) return
+        cancelNwgP2pWait()
+        pxcSession = null
+        session?.stop()
+        if (wasAwaiting && state.value.connecting) {
+            p2p.disconnect()
+        }
+        recordNwg(
+            if (session != null) "已停止测试图推流，正在释放三端口监听与编码器"
+            else "已取消 NWG150 P2P 自动连接",
+        )
+        mutableState.update { it.copy(nwgRunning = false, nwgStatus = "测试图推流已停止") }
+        releaseForegroundIfIdle()
+    }
+
+    private fun recordNwg(message: String) {
+        if (message.isBlank()) return
+        val line = "${LocalTime.now().format(NWG_TIME_FORMAT)}  $message"
+        android.util.Log.i("CarWithinNwg", line)
+        mutableState.update { current ->
+            val updated = current.nwgLogs + line
+            current.copy(nwgLogs = if (updated.size > 250) updated.takeLast(250) else updated)
+        }
+    }
+
     internal fun record(message: String) {
         if (message.isBlank()) return
         android.util.Log.i("CarWithin", message)
         mutableState.update { it.copy(logs = (listOf(message) + it.logs).take(30)) }
+    }
+
+    internal fun recordP2pPermissionDenied(missingPermissions: List<String>) {
+        val detail = if (missingPermissions.isEmpty()) {
+            "附近 Wi-Fi 设备与精确位置权限"
+        } else {
+            missingPermissions.joinToString("、")
+        }
+        val message = "未授予 $detail，无法发起 P2P 扫描，请在应用权限中允许后重试"
+        record(message)
+        if (state.value.model == InstrumentModel.NWG150_PXC) {
+            recordNwg("[P2P] ✗ $message")
+            mutableState.update { it.copy(connection = "缺少 P2P 所需权限", nwgStatus = message) }
+        }
     }
 
     private fun keepRunning() {
@@ -382,7 +802,7 @@ class ProjectionService : Service() {
     }
 
     private fun releaseForegroundIfIdle() {
-        if (source == null && output == null && foreground) {
+        if (source == null && output == null && pxcSession == null && !nwgAwaitingP2p && foreground) {
             foreground = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -390,6 +810,9 @@ class ProjectionService : Service() {
     }
 
     override fun onDestroy() {
+        cancelNwgP2pWait()
+        pxcSession?.stop()
+        pxcSession = null
         output?.stop()
         output = null
         val session = source
@@ -399,6 +822,7 @@ class ProjectionService : Service() {
         p2p.close()
         receiver.shutdownNow()
         sender.shutdown()
+        pxcExecutor.shutdownNow()
         main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
@@ -547,7 +971,10 @@ class ProjectionService : Service() {
     }
 
     companion object {
+        internal const val DEFAULT_NWG_WIFI_SSID = "NWG150-174FB3"
+        private const val NWG_P2P_DISCOVERY_TIMEOUT_MS = 15_000L
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
+        private val NWG_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
     }
 }

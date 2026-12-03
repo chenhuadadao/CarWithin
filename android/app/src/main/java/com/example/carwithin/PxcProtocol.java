@@ -253,7 +253,7 @@ public final class PxcProtocol {
      * fixed one-way exceptions.
      */
     public static boolean needsGenericAck(int command) {
-        if ((command & 1) == 1) {
+        if (command == 0 || (command & 1) == 1) {
             return false;
         }
         int high = command & 0xFF00_0000;

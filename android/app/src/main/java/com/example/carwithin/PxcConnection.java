@@ -89,19 +89,36 @@ public final class PxcConnection implements AutoCloseable {
     private PxcIdentity identity;
     private String huid;
     private Socket videoSocket;
+    private Socket c2pChannel;
     private Socket p2cChannel;
+    private int controlConnectionsAccepted;
+    private boolean firstControlHeartbeatLogged;
+    private boolean firstMediaHeartbeatLogged;
     private boolean pendingSwitchFront;
     private boolean configured;
     private boolean mediaStarted;
     private boolean reverseConnectedReported;
     private boolean firstPullReported;
     private int pendingFrameRequests;
+    private long pullRequestsReceived;
     private int framesSent;
-    private PxcProtocol.MediaSize negotiated = new PxcProtocol.MediaSize(800, 480, 30);
+    private PxcProtocol.MediaSize negotiated = new PxcProtocol.MediaSize(
+            PxcTestPatternSession.DEFAULT_WIDTH,
+            PxcTestPatternSession.DEFAULT_HEIGHT,
+            PxcTestPatternSession.DEFAULT_FPS);
 
     private volatile int boundControlPort;
     private volatile int boundMediaPort;
     private volatile int boundVideoPort;
+
+    public PxcConnection(
+            P2pController.Route route,
+            PxcConfig config,
+            PhoneInfo phoneInfo,
+            IdentitySupplier identitySupplier,
+            Listener listener) {
+        this(WifiLanRoute.fromP2pRoute(route), config, phoneInfo, identitySupplier, listener);
+    }
 
     public PxcConnection(
             WifiLanRoute route,
@@ -128,9 +145,33 @@ public final class PxcConnection implements AutoCloseable {
         }
     }
 
+    public int controlConnectionsAccepted() {
+        synchronized (stateLock) {
+            return controlConnectionsAccepted;
+        }
+    }
+
+    public boolean hasDualControlChannels() {
+        synchronized (stateLock) {
+            return c2pChannel != null && p2cChannel != null && c2pChannel != p2cChannel;
+        }
+    }
+
     public int boundControlPort() { return boundControlPort; }
     public int boundMediaPort() { return boundMediaPort; }
     public int boundVideoPort() { return boundVideoPort; }
+
+    public long pullRequestsReceived() {
+        synchronized (stateLock) {
+            return pullRequestsReceived;
+        }
+    }
+
+    public int framesSent() {
+        synchronized (stateLock) {
+            return framesSent;
+        }
+    }
 
     /**
      * Starts listeners on 10922/10921/10920, probes 10930, and blocks until RSA identity, media
@@ -337,7 +378,8 @@ public final class PxcConnection implements AutoCloseable {
                 }
                 accepted.setTcpNoDelay(true);
                 int localPort = server.getLocalPort();
-                log(config.dashboardName() + " ★ 仪表回连 TCP " + localPort + "（" + kind + "）");
+                int remotePort = accepted.getPort();
+                int controlSeq = 0;
 
                 boolean reportReverse = false;
                 if (kind == ChannelKind.VIDEO) {
@@ -351,24 +393,29 @@ public final class PxcConnection implements AutoCloseable {
                             stateLock.notifyAll();
                         } else {
                             closeQuietly(accepted);
-                            if (config.respondToEveryPullWithEmptyFrame()) {
-                                continue;
-                            }
                             continue;
                         }
                     }
                 } else {
                     synchronized (stateLock) {
+                        if (kind == ChannelKind.CONTROL) {
+                            controlSeq = ++controlConnectionsAccepted;
+                        }
                         if (!reverseConnectedReported) {
                             reverseConnectedReported = true;
                             reportReverse = true;
                         }
                     }
                 }
+                String channelTag = kind == ChannelKind.CONTROL
+                        ? (localPort + "#" + controlSeq + "(:" + remotePort + ")")
+                        : (localPort + "(:" + remotePort + ")");
+                log(config.dashboardName() + " ★ 仪表回连 TCP " + channelTag + " ← "
+                        + remote.getHostAddress() + "（" + kind + "）");
                 if (reportReverse) {
                     stage(Stage.REVERSE_CONNECTED, "仪表已开始反连本机端口");
                 }
-                threads.execute(() -> serveSocket(accepted, kind));
+                threads.execute(() -> serveSocket(accepted, kind, channelTag));
             }
         } catch (IOException e) {
             if (!isClosed()) {
@@ -377,18 +424,18 @@ public final class PxcConnection implements AutoCloseable {
         }
     }
 
-    private void serveSocket(Socket socket, ChannelKind kind) {
+    private void serveSocket(Socket socket, ChannelKind kind, String channelTag) {
         try {
             InputStream in = socket.getInputStream();
             if (kind == ChannelKind.CONTROL) {
                 while (!isClosed()) {
                     PxcProtocol.ControlFrame frame = PxcProtocol.readControl(in);
-                    handleControl(socket, frame);
+                    handleControl(socket, channelTag, frame);
                 }
             } else {
                 while (!isClosed()) {
                     PxcProtocol.AuxiliaryFrame frame = PxcProtocol.readAuxiliary(in);
-                    handleMedia(socket, kind, frame);
+                    handleMedia(socket, kind, channelTag, frame);
                 }
             }
         } catch (IOException e) {
@@ -396,6 +443,9 @@ public final class PxcConnection implements AutoCloseable {
                 return;
             }
             synchronized (stateLock) {
+                if (c2pChannel == socket) {
+                    c2pChannel = null;
+                }
                 if (p2cChannel == socket) {
                     p2cChannel = null;
                 }
@@ -404,85 +454,116 @@ public final class PxcConnection implements AutoCloseable {
             // not in strict pull-every-frame mode) does not tear down the whole session.
             if (e instanceof EOFException
                     && (kind != ChannelKind.VIDEO || !config.respondToEveryPullWithEmptyFrame())) {
-                log(config.dashboardName() + " " + kind + " 辅助连接正常结束");
+                log(config.dashboardName() + " " + kind + " " + channelTag + " 辅助连接正常结束");
                 return;
             }
-            log(config.dashboardName() + " " + kind + " 通道中断：" + e.getMessage());
+            log(config.dashboardName() + " " + kind + " " + channelTag + " 通道中断：" + e.getMessage());
             fail(e);
         }
     }
 
     // ------------------------------------------------------------ Control Channel (10922)
 
-    private void handleControl(Socket socket, PxcProtocol.ControlFrame request) throws IOException {
+    private void handleControl(Socket socket, String channelTag, PxcProtocol.ControlFrame request) throws IOException {
         int cmd = request.command();
+        int reqId = request.identifier();
+        int len = request.payload().length;
         switch (cmd) {
             case PxcProtocol.CMD_CHANNEL_CONTROL -> {
+                synchronized (stateLock) {
+                    c2pChannel = socket;
+                }
                 replyControl(socket, request, null);
-                log(config.dashboardName() + " 主控制通道握手 0x00010000 → 0x00010001");
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (C2P控制通道, id=%d, %dB) → 0x%08x",
+                        config.dashboardName(), channelTag, cmd, reqId, len, cmd + 1));
             }
             case PxcProtocol.CMD_CHANNEL_DATA -> {
                 replyControl(socket, request, null);
                 boolean sendNow = false;
+                boolean dualReady;
                 synchronized (stateLock) {
                     p2cChannel = socket;
+                    dualReady = c2pChannel != null && c2pChannel != socket;
                     if (pendingSwitchFront) {
                         pendingSwitchFront = false;
                         sendNow = true;
                     }
                 }
-                log(config.dashboardName() + " P2C 数据控制通道就绪（0x00020000）");
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (P2C推送通道, id=%d, %dB) → 0x%08x%s",
+                        config.dashboardName(), channelTag, cmd, reqId, len, cmd + 1,
+                        dualReady ? "（10922 双连接 C2P+P2C 均已就绪）" : ""));
                 if (sendNow && config.sendSwitchFront()) {
                     sendSwitchFront(socket);
                 }
             }
-            case PxcProtocol.CMD_CLIENT_INFO -> handleClientInfo(socket, request);
+            case PxcProtocol.CMD_CLIENT_INFO -> handleClientInfo(socket, channelTag, request);
             case PxcProtocol.CMD_QUERY_SPEED -> {
                 replyControl(socket, request, null);
-                log(config.dashboardName() + " 仪表查询链路速度 0x00010690 → 0x00010691");
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (QUERY_SPEED, id=%d, %dB) → 0x%08x",
+                        config.dashboardName(), channelTag, cmd, reqId, len, cmd + 1));
             }
             case PxcProtocol.CMD_CHANNEL_AUTH -> {
                 if (config.replyChannelAuth0x103b0()) {
                     replyControl(socket, request, null);
                     // Strictly redact payload (may contain hotspot password/credentials).
-                    log(config.dashboardName() + " 通道鉴权信息 0x000103b0（"
-                            + request.payload().length + " 字节，已脱敏）→ 回空确认 0x000103b1");
+                    log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (CHANNEL_AUTH, id=%d, %dB 已脱敏) → 0x%08x",
+                            config.dashboardName(), channelTag, cmd, reqId, len, cmd + 1));
+                } else {
+                    log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (CHANNEL_AUTH, id=%d, %dB 已脱敏，按配置忽略)",
+                            config.dashboardName(), channelTag, cmd, reqId, len));
                 }
             }
-            case PxcProtocol.CMD_CHECK_SN -> handleCheckSn(socket, request);
+            case PxcProtocol.CMD_CHECK_SN -> handleCheckSn(socket, channelTag, request);
             case PxcProtocol.CMD_PHONE_CAPABILITIES -> {
                 replyControl(socket, request, null);
-                log(config.dashboardName() + " 手机能力 0x00010040 → 0x00010041");
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (PHONE_CAPABILITIES, id=%d, %dB) → 0x%08x",
+                        config.dashboardName(), channelTag, cmd, reqId, len, cmd + 1));
             }
             case PxcProtocol.CMD_QUERY_TIME -> {
                 Map<String, Object> timeJson = PxcProtocol.buildTimeSyncObject(
                         System.currentTimeMillis(), TimeZone.getDefault());
                 replyControl(socket, request, PxcProtocol.toJsonBytes(timeJson));
-                log(config.dashboardName() + " 已响应时间同步 0x00010450 → 0x00010451");
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (QUERY_TIME, id=%d, %dB) → 0x%08x",
+                        config.dashboardName(), channelTag, cmd, reqId, len, cmd + 1));
             }
-            case PxcProtocol.CMD_HEARTBEAT -> replyControl(socket, request, null);
+            case PxcProtocol.CMD_HEARTBEAT -> {
+                replyControl(socket, request, null);
+                boolean logFirst;
+                synchronized (stateLock) {
+                    logFirst = !firstControlHeartbeatLogged;
+                    firstControlHeartbeatLogged = true;
+                }
+                if (logFirst) {
+                    log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (HEARTBEAT, id=%d) → 0x%08x（后续心跳静默应答）",
+                            config.dashboardName(), channelTag, cmd, reqId, cmd + 1));
+                }
+            }
             case PxcProtocol.CMD_QUERY_STATUS, PxcProtocol.CMD_QUERY_WEATHER, PxcProtocol.CMD_UPDATE_NOTICE -> {
                 replyControl(socket, request, null);
-                log(String.format(Locale.ROOT, "%s 收到 0x%08x → 回空确认 0x%08x",
-                        config.dashboardName(), cmd, cmd + 1));
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (id=%d, %dB) → 0x%08x",
+                        config.dashboardName(), channelTag, cmd, reqId, len, cmd + 1));
             }
             default -> {
-                log(String.format(Locale.ROOT, "%s 控制通道未命名命令 0x%08x（%d 字节）",
-                        config.dashboardName(), cmd, request.payload().length));
-                if (config.replyGenericEvenCommands() && PxcProtocol.needsGenericAck(cmd)) {
+                String preview = safePayloadPreview(request.payload());
+                boolean ack = config.replyGenericEvenCommands() && PxcProtocol.needsGenericAck(cmd);
+                if (ack) {
                     replyControl(socket, request, null);
-                    log(String.format(Locale.ROOT, "%s → 通用偶数应答 0x%08x", config.dashboardName(), cmd + 1));
                 }
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (未命名控制命令, id=%d, %dB%s)%s",
+                        config.dashboardName(), channelTag, cmd, reqId, len,
+                        preview.isEmpty() ? "" : ", " + preview,
+                        ack ? String.format(Locale.ROOT, " → 通用应答 0x%08x", cmd + 1) : "（不回包）"));
             }
         }
     }
 
-    private void handleClientInfo(Socket socket, PxcProtocol.ControlFrame request) throws IOException {
+    private void handleClientInfo(Socket socket, String channelTag, PxcProtocol.ControlFrame request) throws IOException {
         Map<String, Object> info;
         try {
             info = PxcProtocol.parseJsonObject(request.payload());
         } catch (IOException e) {
-            log(config.dashboardName() + " 仪表身份载荷不是有效 JSON，忽略");
+            log(String.format(Locale.ROOT, "%s [%s] ← 0x%08x (CLIENT_INFO, %dB) 载荷不是有效 JSON，忽略",
+                    config.dashboardName(), channelTag, request.command(), request.payload().length));
             return;
         }
         String huName = PxcProtocol.stringField(info, "HUName", "huName");
@@ -500,6 +581,7 @@ public final class PxcConnection implements AutoCloseable {
             throw new IOException("PXC 会话已关闭");
         }
 
+        int repliedSupportFunction = config.echoSupportFunction() ? reportedSupportFunction : 0;
         byte[] signature = currentIdentity.signHuid(peerHuid);
         Map<String, Object> reply = new LinkedHashMap<>();
         reply.put("pxcVersion", "1.0.2");
@@ -515,7 +597,7 @@ public final class PxcConnection implements AutoCloseable {
         reply.put("encryptedHUID", Base64.getEncoder().encodeToString(signature));
         reply.put("bluetoothName", phoneInfo.bluetoothName());
         reply.put("supportH264IFrame", true);
-        reply.put("supportFunction", config.echoSupportFunction() ? reportedSupportFunction : 0);
+        reply.put("supportFunction", repliedSupportFunction);
         reply.put("appVersionFingerPrint", config.appVersionFingerprint());
         if (config.includeSupportFunctionEx()) {
             reply.put("supportFunctionEx", 0);
@@ -528,11 +610,16 @@ public final class PxcConnection implements AutoCloseable {
             stateLock.notifyAll();
         }
         String label = huName == null ? "-" : huName;
+        log(String.format(Locale.ROOT,
+                "%s [%s] ← 0x%08x (CLIENT_INFO, id=%d) HUName=%s HUID=%s sf=%d → 0x%08x (RSA-%d, pkg=%s, sf=%d)",
+                config.dashboardName(), channelTag, request.command(), request.identifier(),
+                label, peerHuid, reportedSupportFunction, request.command() + 1,
+                currentIdentity.keyBits(), config.packageName(), repliedSupportFunction));
         stage(Stage.IDENTITY_AUTHENTICATED, "RSA-" + currentIdentity.keyBits()
                 + " 鉴权已回应（HUName=" + label + "，HUID=" + peerHuid + "）");
     }
 
-    private void handleCheckSn(Socket socket, PxcProtocol.ControlFrame request) throws IOException {
+    private void handleCheckSn(Socket socket, String channelTag, PxcProtocol.ControlFrame request) throws IOException {
         String sn = "";
         try {
             Map<String, Object> obj = PxcProtocol.parseJsonObject(request.payload());
@@ -552,7 +639,12 @@ public final class PxcConnection implements AutoCloseable {
         result.put("id", sn);
         result.put("client_set", config.serialResultClientSet());
         writeSocket(socket, PxcProtocol.encodeControlJson(PxcProtocol.CMD_SERIAL_RESULT, 0, result));
-        log(config.dashboardName() + " SN 校验 0x000103e0 → 已回 0x000201c0（isOk=true）");
+        log(String.format(Locale.ROOT,
+                "%s [%s] ← 0x%08x (CHECK_SN, id=%d, sn=%s) → %s0x%08x (isOk=true, client_set=%s)",
+                config.dashboardName(), channelTag, request.command(), request.identifier(),
+                sn.isEmpty() ? "-" : sn,
+                config.ackCheckSnRequest() ? "0x000103e1 + " : "",
+                PxcProtocol.CMD_SERIAL_RESULT, config.serialResultClientSet()));
     }
 
     private void replyControl(Socket socket, PxcProtocol.ControlFrame request, byte[] payload) throws IOException {
@@ -562,18 +654,52 @@ public final class PxcConnection implements AutoCloseable {
 
     private void sendSwitchFront(Socket socket) throws IOException {
         writeSocket(socket, PxcProtocol.encodeControl(PxcProtocol.CMD_SWITCH_FRONT, 0, null));
-        log(config.dashboardName() + " → 已发送 0x000201d0 SWITCH_FRONT");
+        log(config.dashboardName() + " [P2C] → 已发送 0x000201d0 (SWITCH_FRONT)");
+    }
+
+    private static String safePayloadPreview(byte[] payload) {
+        if (payload == null || payload.length == 0) {
+            return "";
+        }
+        int end = payload.length;
+        while (end > 0 && payload[end - 1] == 0) {
+            end--;
+        }
+        if (end == 0) {
+            return "";
+        }
+        String text = new String(payload, 0, Math.min(end, 160), StandardCharsets.UTF_8).trim();
+        if (!text.startsWith("{")) {
+            return "";
+        }
+        String lower = text.toLowerCase(Locale.ROOT);
+        if (lower.contains("password") || lower.contains("passwd") || lower.contains("secret") || lower.contains("token")) {
+            return "<JSON 已脱敏>";
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') {
+                return "";
+            }
+        }
+        return end > 120 ? text.substring(0, 120) + "…" : text;
     }
 
     // ------------------------------------------------------------ Media (10921) & Video Pull (10920)
 
-    private void handleMedia(Socket socket, ChannelKind kind, PxcProtocol.AuxiliaryFrame request) throws IOException {
+    private void handleMedia(Socket socket, ChannelKind kind, String channelTag, PxcProtocol.AuxiliaryFrame request) throws IOException {
         int cmd = request.command();
+        int token = request.token();
+        int len = request.payload().length;
         switch (cmd) {
             case PxcProtocol.AUX_CONFIG_CAPTURE -> {
                 byte[] body = request.payload();
                 PxcProtocol.CaptureConfiguration capture = PxcProtocol.parseCaptureConfiguration(body, config);
                 PxcProtocol.MediaSize size = capture.size();
+                int rawW = PxcProtocol.readU16LE(body, 0);
+                int rawH = PxcProtocol.readU16LE(body, 2);
+                int rawEnc = body.length >= 12 ? PxcProtocol.readS32LE(body, 8) : -1;
+                byte[] replyPayload = capture.replyPayload();
 
                 Socket p2cTarget = null;
                 synchronized (stateLock) {
@@ -589,13 +715,19 @@ public final class PxcConnection implements AutoCloseable {
                 }
 
                 writeSocket(socket, PxcProtocol.encodeAuxiliary(
-                        PxcProtocol.AUX_CONFIG_CAPTURE + 1, request.token(), capture.replyPayload()));
+                        PxcProtocol.AUX_CONFIG_CAPTURE + 1, token, replyPayload));
+
+                log(String.format(Locale.ROOT,
+                        "%s [%s] ← 0x%04x (CONFIG_CAPTURE, token=%d, %dB) 原始=%dx%d reportedFps=%s rawEnc=%d → 0x%04x 协商=%dx%d@%d enc=%d (%dB)",
+                        config.dashboardName(), channelTag, cmd, token, len,
+                        rawW, rawH, capture.reportedFps() == null ? "-" : capture.reportedFps().toString(), rawEnc,
+                        cmd + 1, size.width(), size.height(), size.fps(), capture.encoder(), replyPayload.length));
 
                 if (config.sendSwitchFront()) {
                     if (p2cTarget != null) {
                         sendSwitchFront(p2cTarget);
                     } else {
-                        log(config.dashboardName() + " P2C 通道尚未就绪，SWITCH_FRONT 将在 0x20000 到达后补发");
+                        log(config.dashboardName() + " P2C 通道尚未就绪，SWITCH_FRONT 将在 0x00020000 到达后补发");
                     }
                 }
 
@@ -608,32 +740,51 @@ public final class PxcConnection implements AutoCloseable {
                 stage(Stage.MEDIA_NEGOTIATED, "协商分辨率 " + size.width() + "×" + size.height()
                         + "@" + size.fps() + " FPS（encoder=" + capture.encoder() + "）");
             }
-            case PxcProtocol.AUX_GET_VERSION -> writeSocket(socket, PxcProtocol.encodeAuxiliary(
-                    PxcProtocol.AUX_GET_VERSION + 1, request.token(), PxcProtocol.versionReplyPayload()));
-            case PxcProtocol.AUX_MEDIA_HEARTBEAT -> writeSocket(socket, PxcProtocol.encodeAuxiliary(
-                    PxcProtocol.AUX_MEDIA_HEARTBEAT + 1, request.token(), null));
+            case PxcProtocol.AUX_GET_VERSION -> {
+                writeSocket(socket, PxcProtocol.encodeAuxiliary(
+                        PxcProtocol.AUX_GET_VERSION + 1, token, PxcProtocol.versionReplyPayload()));
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%04x (GET_VERSION, token=%d, %dB) → 0x%04x (v3.1)",
+                        config.dashboardName(), channelTag, cmd, token, len, cmd + 1));
+            }
+            case PxcProtocol.AUX_MEDIA_HEARTBEAT -> {
+                writeSocket(socket, PxcProtocol.encodeAuxiliary(
+                        PxcProtocol.AUX_MEDIA_HEARTBEAT + 1, token, null));
+                boolean logFirst;
+                synchronized (stateLock) {
+                    logFirst = !firstMediaHeartbeatLogged;
+                    firstMediaHeartbeatLogged = true;
+                }
+                if (logFirst) {
+                    log(String.format(Locale.ROOT, "%s [%s] ← 0x%04x (MEDIA_HEARTBEAT, token=%d) → 0x%04x（后续心跳静默应答）",
+                            config.dashboardName(), channelTag, cmd, token, cmd + 1));
+                }
+            }
             case PxcProtocol.AUX_CONFIG_EXTEND -> {
                 Map<String, Object> body = new LinkedHashMap<>();
                 body.put("state", 0);
                 writeSocket(socket, PxcProtocol.encodeAuxiliary(
-                        PxcProtocol.AUX_CONFIG_EXTEND + 1, request.token(), PxcProtocol.toJsonBytes(body)));
-                log(config.dashboardName() + " 扩展采集配置 0x60 → 回 0x61");
+                        PxcProtocol.AUX_CONFIG_EXTEND + 1, token, PxcProtocol.toJsonBytes(body)));
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%04x (CONFIG_EXTEND, token=%d, %dB) → 0x%04x (state=0)",
+                        config.dashboardName(), channelTag, cmd, token, len, cmd + 1));
             }
             case PxcProtocol.AUX_DATA_START -> {
                 synchronized (stateLock) {
                     if (!configured) {
-                        throw new IOException("仪表在媒体配置完成前请求开流（0x70）");
+                        throw new IOException("仪表在媒体配置完成前请求开流（0x0070）");
                     }
                     mediaStarted = true;
                     stateLock.notifyAll();
                 }
                 writeSocket(socket, PxcProtocol.encodeAuxiliary(
-                        PxcProtocol.AUX_DATA_START + 1, request.token(), null));
-                stage(Stage.STREAM_STARTED, "仪表请求开流 0x70 → 已回 0x71，等待 0x72 拉流");
+                        PxcProtocol.AUX_DATA_START + 1, token, null));
+                log(String.format(Locale.ROOT, "%s [%s] ← 0x%04x (DATA_START, token=%d, %dB) → 0x%04x",
+                        config.dashboardName(), channelTag, cmd, token, len, cmd + 1));
+                stage(Stage.STREAM_STARTED, "仪表请求开流 0x0070 → 已回 0x0071，等待 0x0072 拉流");
             }
             case PxcProtocol.AUX_DATA_NEXT -> {
                 boolean firstPull = false;
                 synchronized (stateLock) {
+                    pullRequestsReceived++;
                     pendingFrameRequests = config.respondToEveryPullWithEmptyFrame()
                             ? (pendingFrameRequests + 1)
                             : 1;
@@ -644,11 +795,11 @@ public final class PxcConnection implements AutoCloseable {
                     stateLock.notifyAll();
                 }
                 if (firstPull) {
-                    stage(Stage.FIRST_PULL_RECEIVED, "收到仪表首个 0x72 拉帧请求");
+                    stage(Stage.FIRST_PULL_RECEIVED, "收到仪表首个 0x0072 拉帧请求（" + channelTag + "）");
                 }
             }
-            default -> log(String.format(Locale.ROOT, "%s %s 通道未命名命令 %d（%d 字节）",
-                    config.dashboardName(), kind, cmd, request.payload().length));
+            default -> log(String.format(Locale.ROOT, "%s [%s] ← 0x%04x (未命名%s命令, token=%d, %dB)",
+                    config.dashboardName(), channelTag, cmd, kind, token, len));
         }
     }
 
@@ -842,6 +993,7 @@ public final class PxcConnection implements AutoCloseable {
         synchronized (stateLock) {
             wasClosed = closed;
             closed = true;
+            c2pChannel = null;
             p2cChannel = null;
             videoSocket = null;
             pendingSwitchFront = false;

@@ -1,8 +1,10 @@
 package com.example.carwithin;
 
 import android.content.Context;
+import android.net.Network;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -114,12 +116,34 @@ public final class EasyConnDiscovery {
      * Must be called off the main thread. Returns {@code null} when nothing matches or on failure.
      */
     public static Endpoint find(Context context, String expectedIp, long timeoutMs) {
+        return find(context, null, expectedIp, timeoutMs);
+    }
+
+    /**
+     * Searches the specified Wi-Fi {@link Network} (on API 33+, falling back to system default)
+     * for {@code _EasyConn._tcp.} for up to {@code timeoutMs}, acquiring a {@link WifiManager.MulticastLock}
+     * best-effort so OEM Wi-Fi filters do not drop mDNS responses.
+     */
+    public static Endpoint find(Context context, Network network, String expectedIp, long timeoutMs) {
         if (context == null || timeoutMs <= 0) {
             return null;
         }
-        NsdManager nsd = (NsdManager) context.getApplicationContext().getSystemService(Context.NSD_SERVICE);
+        Context appContext = context.getApplicationContext();
+        NsdManager nsd = (NsdManager) appContext.getSystemService(Context.NSD_SERVICE);
         if (nsd == null) {
             return null;
+        }
+
+        WifiManager.MulticastLock multicastLock = null;
+        try {
+            WifiManager wifi = (WifiManager) appContext.getSystemService(Context.WIFI_SERVICE);
+            if (wifi != null) {
+                multicastLock = wifi.createMulticastLock("CarWithin-EasyConn-mDNS");
+                multicastLock.setReferenceCounted(false);
+                multicastLock.acquire();
+            }
+        } catch (Exception ignored) {
+            multicastLock = null;
         }
 
         CountDownLatch found = new CountDownLatch(1);
@@ -188,8 +212,18 @@ public final class EasyConnDiscovery {
 
         boolean discoveryStarted = false;
         try {
-            nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
-            discoveryStarted = true;
+            if (Build.VERSION.SDK_INT >= 33 && network != null) {
+                try {
+                    nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, network, callbackExecutor, discoveryListener);
+                    discoveryStarted = true;
+                } catch (Exception ignored) {
+                    nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+                    discoveryStarted = true;
+                }
+            } else {
+                nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
+                discoveryStarted = true;
+            }
             found.await(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -213,6 +247,14 @@ public final class EasyConnDiscovery {
                 }
             }
             callbackExecutor.shutdownNow();
+            if (multicastLock != null) {
+                try {
+                    if (multicastLock.isHeld()) {
+                        multicastLock.release();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
         }
         return result.get();
     }

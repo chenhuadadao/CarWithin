@@ -12,15 +12,23 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
     NINEBOT_FIVE("九号 5 寸", StreamProfile.defaults()),
     NINEBOT_SEVEN("九号 7 寸（实验）", StreamProfile.sevenInch()),
     TAILING("台铃 4.3 寸", StreamProfile.tailing43()),
-    ZEEHO("极核 6.2 寸", StreamProfile.zeeho62());
+    ZEEHO("极核 6.2 寸", StreamProfile.zeeho62()),
+    NWG150_PXC("五羊本田 NWG150 (亿连实验)", StreamProfile.nwg150Pxc());
 
     val supportsVehicleBle get() = this == NINEBOT_JPEG || this == NINEBOT_FIVE || this == NINEBOT_SEVEN
+    val usesWifiLanPxc get() = profile.transport() == StreamProfile.Transport.WIFI_LAN_PXC
 
     fun matches(name: String?) = when (this) {
         NINEBOT_SEVEN -> name?.matches(Regex("DIRECT-[A-Za-z0-9]{8}")) == true
         TAILING -> DeviceCatalog.tailingCandidate(name)
         ZEEHO -> DeviceCatalog.zeehoCandidate(name)
+        NWG150_PXC -> DeviceCatalog.nwg150Candidate(name)
         else -> DeviceCatalog.ninebotCandidate(name)
+    }
+
+    fun matches(name: String?, nwgPrefix: String?) = when (this) {
+        NWG150_PXC -> DeviceCatalog.nwg150Candidate(name, nwgPrefix)
+        else -> matches(name)
     }
 }
 
