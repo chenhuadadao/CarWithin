@@ -484,10 +484,11 @@ public final class PxcTestPatternSession {
             }
             finishReason = "测试图推流已停止（0x72 拉帧 " + connection.pullRequestsReceived()
                     + " 次，已发 " + sentFrames + " 帧）";
-        } catch (Exception e) {
+        } catch (Throwable t) {
             if (!stopped) {
-                String msg = e.getMessage();
-                finishReason = "NWG150 推流中断：" + (msg == null || msg.isBlank() ? e.getClass().getSimpleName() : msg);
+                String msg = t.getMessage();
+                String detail = t.getClass().getSimpleName() + (msg == null || msg.isBlank() ? "" : ": " + msg);
+                finishReason = "NWG150 推流中断：" + detail;
                 listener.onLog("✗ " + finishReason);
             } else {
                 finishReason = "测试图推流已停止";
@@ -495,32 +496,44 @@ public final class PxcTestPatternSession {
         } finally {
             activeConnection = null;
             if (connection != null) {
-                connection.close();
+                try {
+                    connection.close();
+                } catch (Throwable ignored) {
+                }
             }
             if (codec != null) {
                 try {
                     codec.stop();
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
                 try {
                     codec.release();
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
             }
             if (gpu != null) {
                 try {
                     gpu.close();
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
             }
             if (bitmap != null) {
-                bitmap.recycle();
+                try {
+                    bitmap.recycle();
+                } catch (Throwable ignored) {
+                }
             }
             if (baseRoute != null) {
-                baseRoute.close();
+                try {
+                    baseRoute.close();
+                } catch (Throwable ignored) {
+                }
             }
             workerThread = null;
-            listener.onFinished(finishReason == null ? "测试图推流已停止" : finishReason);
+            try {
+                listener.onFinished(finishReason == null ? "测试图推流已停止" : finishReason);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -598,22 +611,23 @@ public final class PxcTestPatternSession {
             gpu = new GpuEncoderSurface(codec.createInputSurface(), width, height);
             codec.start();
             return new EncoderHolder(codec, gpu, resolvedName);
-        } catch (Exception surfaceError) {
+        } catch (Throwable surfaceError) {
             if (gpu != null) {
                 try {
                     gpu.close();
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
                 gpu = null;
             }
             if (codec != null) {
                 try {
                     codec.release();
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
                 codec = null;
             }
-            listener.onLog("Surface 编码初始化回退 YUV420：" + surfaceError.getMessage());
+            listener.onLog("Surface 编码初始化回退 YUV420：" + surfaceError.getClass().getSimpleName()
+                    + (surfaceError.getMessage() == null ? "" : ": " + surfaceError.getMessage()));
         }
 
         // Attempt 3: CPU YUV420Flexible fallback
@@ -631,15 +645,16 @@ public final class PxcTestPatternSession {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             codec.start();
             return new EncoderHolder(codec, null, resolvedName);
-        } catch (Exception yuvError) {
+        } catch (Throwable yuvError) {
             if (codec != null) {
                 try {
                     codec.release();
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
             }
             throw new IOException("无法按 " + width + "×" + height + "@" + fps + " 初始化 H.264 编码器："
-                    + yuvError.getMessage(), yuvError);
+                    + yuvError.getClass().getSimpleName()
+                    + (yuvError.getMessage() == null ? "" : ": " + yuvError.getMessage()), yuvError);
         }
     }
 

@@ -1,5 +1,6 @@
 package com.example.carwithin
 
+import android.content.pm.ServiceInfo
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,7 +11,9 @@ import org.junit.Test
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class PxcTestPatternSessionTest {
 
@@ -404,6 +407,118 @@ class PxcTestPatternSessionTest {
         val wifiOffFailure = P2pController.formatFailureMessage("discoverPeers 扫描", 0, false, true)
         assertTrue(wifiOffFailure.contains("reason=0(ERROR 系统内部错误)"))
         assertTrue(wifiOffFailure.contains("Wi-Fi 开关未开启"))
+    }
+
+    @Test
+    fun foregroundServiceTypeUsesConnectedDeviceWithoutMediaProjectionToken() {
+        assertEquals(0, ProjectionService.resolveForegroundServiceType(28, false))
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            ProjectionService.resolveForegroundServiceType(29, false),
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            ProjectionService.resolveForegroundServiceType(37, false),
+        )
+        assertEquals(
+            0,
+            ProjectionService.resolveForegroundServiceType(37, false) and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+        )
+        assertEquals(
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+            ProjectionService.resolveForegroundServiceType(37, true),
+        )
+    }
+
+    @Test
+    fun startButtonDebounceWindowIs600Ms() {
+        assertEquals(600L, ProjectionService.NWG_START_DEBOUNCE_MS)
+        assertFalse(ProjectionService.shouldDebounce(0L, 1_000L))
+        assertTrue(ProjectionService.shouldDebounce(1_000L, 1_000L))
+        assertTrue(ProjectionService.shouldDebounce(1_000L, 1_599L))
+        assertFalse(ProjectionService.shouldDebounce(1_000L, 1_600L))
+        assertFalse(ProjectionService.shouldDebounce(1_000L, 2_500L))
+    }
+
+    @Test
+    fun easyConnCleanupGuardsSuppressDuplicateReleaseAndThrowables() {
+        val flag = AtomicBoolean(false)
+        val count = AtomicInteger(0)
+        assertTrue(EasyConnDiscovery.safeRunOnce(flag) {
+            count.incrementAndGet()
+            throw IllegalArgumentException("listener not registered")
+        })
+        assertFalse(EasyConnDiscovery.safeRunOnce(flag) {
+            count.incrementAndGet()
+        })
+        assertEquals(1, count.get())
+
+        // Suppresses Error / RuntimeException such as MulticastLock under-locked
+        EasyConnDiscovery.safeIgnore { throw RuntimeException("MulticastLock under-locked") }
+        EasyConnDiscovery.safeIgnore { throw AssertionError("unexpected native error") }
+    }
+
+    @Test
+    fun p2pInterfaceIpv4ResolutionHandlesNullsAndDelayedDhcpRetries() {
+        assertNull(WifiLanRoute.resolveInterfaceIpv4(null))
+        assertNull(WifiLanRoute.resolveInterfaceIpv4("   "))
+        assertNull(WifiLanRoute.resolveInterfaceIpv4("nonexistent_p2p99"))
+
+        val expected = WifiLanRoute.parseIpv4Strict("192.168.49.128") as Inet4Address
+        val attempts = AtomicInteger(0)
+        val resolved = WifiLanRoute.waitForInterfaceIpv4({
+            when (attempts.incrementAndGet()) {
+                1 -> null
+                2 -> throw RuntimeException("p2p0 link up without dhcp")
+                else -> expected
+            }
+        }, 5, 1L)
+        assertEquals(expected, resolved)
+        assertEquals(3, attempts.get())
+
+        val remote = WifiLanRoute.parseIpv4Strict("192.168.49.1") as Inet4Address
+        assertThrows(IllegalArgumentException::class.java) {
+            WifiLanRoute.fromP2pRoute(null)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            WifiLanRoute.fromP2pRoute(P2pController.Route(Target("NWG150-174FB3", "aa:bb:cc:11:22:33"), "", null, remote, null))
+        }
+    }
+
+    @Test
+    fun crashStoreFormatsTruncatesTo4000CharsAndChainsPreviousHandler() {
+        val boom = IllegalStateException("Test fatal crash", RuntimeException("root cause"))
+        val report = CrashStore.formatCrashReport("2026-12-04 10:00:00.000", "main", boom)
+        assertTrue(report.startsWith(CrashStore.CRASH_HEADER))
+        assertTrue(report.contains("线程：main"))
+        assertTrue(report.contains("IllegalStateException: Test fatal crash"))
+        assertTrue(report.length <= CrashStore.MAX_STACK_TRACE_CHARS)
+        val lines = CrashStore.toDisplayLines(report)
+        assertEquals(CrashStore.CRASH_HEADER, lines.first())
+
+        val giant = RuntimeException("X".repeat(6_000))
+        val truncated = CrashStore.formatCrashReport("2026-12-04 10:00:00.000", "CarWithin-PXC", giant)
+        assertTrue(truncated.length <= CrashStore.MAX_STACK_TRACE_CHARS)
+        assertTrue(truncated.contains("已截断"))
+
+        val written = AtomicReference<String>()
+        val previousCalled = AtomicBoolean(false)
+        val handler = CrashStore.createChainedHandler(
+            { text -> written.set(text) },
+            Thread.UncaughtExceptionHandler { _, _ -> previousCalled.set(true) },
+        )
+        handler.uncaughtException(Thread.currentThread(), boom)
+        assertTrue(written.get().contains("Test fatal crash"))
+        assertTrue(previousCalled.get())
+
+        // Even if persistence throws, previous handler MUST still be invoked.
+        val previousCalledOnWriterError = AtomicBoolean(false)
+        val resilientHandler = CrashStore.createChainedHandler(
+            { _ -> throw AssertionError("disk full") },
+            Thread.UncaughtExceptionHandler { _, _ -> previousCalledOnWriterError.set(true) },
+        )
+        resilientHandler.uncaughtException(Thread.currentThread(), boom)
+        assertTrue(previousCalledOnWriterError.get())
     }
 
     @Test

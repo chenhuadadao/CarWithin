@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -119,6 +120,29 @@ public final class EasyConnDiscovery {
         return find(context, null, expectedIp, timeoutMs);
     }
 
+    /** Runs a cleanup action at most once and suppresses any {@link Throwable}. */
+    static boolean safeRunOnce(AtomicBoolean releasedFlag, Runnable action) {
+        if (releasedFlag == null || action == null || !releasedFlag.compareAndSet(false, true)) {
+            return false;
+        }
+        try {
+            action.run();
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    /** Runs a cleanup action safely, suppressing any {@link Throwable}. */
+    static void safeIgnore(Runnable action) {
+        if (action == null) {
+            return;
+        }
+        try {
+            action.run();
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * Searches the specified Wi-Fi {@link Network} (on API 33+, falling back to system default)
      * for {@code _EasyConn._tcp.} for up to {@code timeoutMs}, acquiring a {@link WifiManager.MulticastLock}
@@ -129,80 +153,101 @@ public final class EasyConnDiscovery {
             return null;
         }
         Context appContext = context.getApplicationContext();
-        NsdManager nsd = (NsdManager) appContext.getSystemService(Context.NSD_SERVICE);
+        NsdManager nsd;
+        try {
+            nsd = (NsdManager) appContext.getSystemService(Context.NSD_SERVICE);
+        } catch (Throwable ignored) {
+            return null;
+        }
         if (nsd == null) {
             return null;
         }
 
         WifiManager.MulticastLock multicastLock = null;
+        boolean multicastAcquired = false;
         try {
             WifiManager wifi = (WifiManager) appContext.getSystemService(Context.WIFI_SERVICE);
             if (wifi != null) {
                 multicastLock = wifi.createMulticastLock("CarWithin-EasyConn-mDNS");
                 multicastLock.setReferenceCounted(false);
                 multicastLock.acquire();
+                multicastAcquired = true;
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             multicastLock = null;
+            multicastAcquired = false;
         }
 
         CountDownLatch found = new CountDownLatch(1);
         AtomicReference<Endpoint> result = new AtomicReference<>();
+        AtomicBoolean discoveryNeedsStop = new AtomicBoolean(false);
+        AtomicBoolean multicastReleased = new AtomicBoolean(false);
         ExecutorService callbackExecutor = Executors.newSingleThreadExecutor();
         List<NsdManager.ServiceInfoCallback> activeCallbacks = new ArrayList<>();
 
         NsdManager.DiscoveryListener discoveryListener = new NsdManager.DiscoveryListener() {
             @Override
             public void onStartDiscoveryFailed(String serviceType, int errorCode) {
+                discoveryNeedsStop.set(false);
                 found.countDown();
             }
 
             @Override
-            public void onStopDiscoveryFailed(String serviceType, int errorCode) {}
+            public void onStopDiscoveryFailed(String serviceType, int errorCode) {
+                discoveryNeedsStop.set(false);
+            }
 
             @Override
             public void onDiscoveryStarted(String serviceType) {}
 
             @Override
-            public void onDiscoveryStopped(String serviceType) {}
+            public void onDiscoveryStopped(String serviceType) {
+                discoveryNeedsStop.set(false);
+            }
 
             @Override
             public void onServiceFound(NsdServiceInfo serviceInfo) {
-                if (result.get() != null) {
-                    return;
-                }
-                if (Build.VERSION.SDK_INT >= 34) {
-                    NsdManager.ServiceInfoCallback callback = new NsdManager.ServiceInfoCallback() {
-                        @Override
-                        public void onServiceInfoCallbackRegistrationFailed(int errorCode) {}
+                try {
+                    if (serviceInfo == null || result.get() != null) {
+                        return;
+                    }
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        NsdManager.ServiceInfoCallback callback = new NsdManager.ServiceInfoCallback() {
+                            @Override
+                            public void onServiceInfoCallbackRegistrationFailed(int errorCode) {}
 
-                        @Override
-                        public void onServiceUpdated(NsdServiceInfo resolved) {
-                            Endpoint ep = parseEndpoint(
-                                    resolved.getHostAddresses(),
-                                    resolved.getPort(),
-                                    resolved.getAttributes(),
-                                    expectedIp);
-                            if (ep != null && result.compareAndSet(null, ep)) {
-                                found.countDown();
+                            @Override
+                            public void onServiceUpdated(NsdServiceInfo resolved) {
+                                try {
+                                    if (resolved == null) {
+                                        return;
+                                    }
+                                    Endpoint ep = parseEndpoint(
+                                            resolved.getHostAddresses(),
+                                            resolved.getPort(),
+                                            resolved.getAttributes(),
+                                            expectedIp);
+                                    if (ep != null && result.compareAndSet(null, ep)) {
+                                        found.countDown();
+                                    }
+                                } catch (Throwable ignored) {
+                                }
                             }
+
+                            @Override
+                            public void onServiceLost() {}
+
+                            @Override
+                            public void onServiceInfoCallbackUnregistered() {}
+                        };
+                        synchronized (activeCallbacks) {
+                            activeCallbacks.add(callback);
                         }
-
-                        @Override
-                        public void onServiceLost() {}
-
-                        @Override
-                        public void onServiceInfoCallbackUnregistered() {}
-                    };
-                    synchronized (activeCallbacks) {
-                        activeCallbacks.add(callback);
+                        safeIgnore(() -> nsd.registerServiceInfoCallback(serviceInfo, callbackExecutor, callback));
+                    } else {
+                        resolveLegacy(nsd, serviceInfo, expectedIp, result, found);
                     }
-                    try {
-                        nsd.registerServiceInfoCallback(serviceInfo, callbackExecutor, callback);
-                    } catch (Exception ignored) {
-                    }
-                } else {
-                    resolveLegacy(nsd, serviceInfo, expectedIp, result, found);
+                } catch (Throwable ignored) {
                 }
             }
 
@@ -210,50 +255,43 @@ public final class EasyConnDiscovery {
             public void onServiceLost(NsdServiceInfo serviceInfo) {}
         };
 
-        boolean discoveryStarted = false;
         try {
             if (Build.VERSION.SDK_INT >= 33 && network != null) {
                 try {
                     nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, network, callbackExecutor, discoveryListener);
-                    discoveryStarted = true;
-                } catch (Exception ignored) {
+                    discoveryNeedsStop.set(true);
+                } catch (Throwable ignored) {
                     nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
-                    discoveryStarted = true;
+                    discoveryNeedsStop.set(true);
                 }
             } else {
                 nsd.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener);
-                discoveryStarted = true;
+                discoveryNeedsStop.set(true);
             }
             found.await(timeoutMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         } finally {
-            if (discoveryStarted) {
-                try {
-                    nsd.stopServiceDiscovery(discoveryListener);
-                } catch (Exception ignored) {
-                }
+            if (discoveryNeedsStop.compareAndSet(true, false)) {
+                safeIgnore(() -> nsd.stopServiceDiscovery(discoveryListener));
             }
             if (Build.VERSION.SDK_INT >= 34) {
                 synchronized (activeCallbacks) {
                     for (NsdManager.ServiceInfoCallback cb : activeCallbacks) {
-                        try {
-                            nsd.unregisterServiceInfoCallback(cb);
-                        } catch (Exception ignored) {
-                        }
+                        safeIgnore(() -> nsd.unregisterServiceInfoCallback(cb));
                     }
                     activeCallbacks.clear();
                 }
             }
-            callbackExecutor.shutdownNow();
-            if (multicastLock != null) {
-                try {
-                    if (multicastLock.isHeld()) {
-                        multicastLock.release();
+            safeIgnore(callbackExecutor::shutdownNow);
+            if (multicastAcquired && multicastLock != null) {
+                final WifiManager.MulticastLock lockToRelease = multicastLock;
+                safeRunOnce(multicastReleased, () -> {
+                    if (lockToRelease.isHeld()) {
+                        lockToRelease.release();
                     }
-                } catch (Exception ignored) {
-                }
+                });
             }
         }
         return result.get();
@@ -266,22 +304,25 @@ public final class EasyConnDiscovery {
             String expectedIp,
             AtomicReference<Endpoint> result,
             CountDownLatch found) {
-        try {
-            nsd.resolveService(serviceInfo, new NsdManager.ResolveListener() {
-                @Override
-                public void onResolveFailed(NsdServiceInfo info, int errorCode) {}
+        safeIgnore(() -> nsd.resolveService(serviceInfo, new NsdManager.ResolveListener() {
+            @Override
+            public void onResolveFailed(NsdServiceInfo info, int errorCode) {}
 
-                @Override
-                public void onServiceResolved(NsdServiceInfo resolved) {
+            @Override
+            public void onServiceResolved(NsdServiceInfo resolved) {
+                try {
+                    if (resolved == null) {
+                        return;
+                    }
                     InetAddress host = resolved.getHost();
                     List<InetAddress> hosts = host == null ? List.of() : List.of(host);
                     Endpoint ep = parseEndpoint(hosts, resolved.getPort(), resolved.getAttributes(), expectedIp);
                     if (ep != null && result.compareAndSet(null, ep)) {
                         found.countDown();
                     }
+                } catch (Throwable ignored) {
                 }
-            });
-        } catch (Exception ignored) {
-        }
+            }
+        }));
     }
 }

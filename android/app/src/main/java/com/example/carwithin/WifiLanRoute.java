@@ -14,14 +14,18 @@ import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Ordinary Wi-Fi LAN route (SoftAP / router / app-scoped {@link WifiNetworkSpecifier}) independent
@@ -33,6 +37,8 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class WifiLanRoute implements AutoCloseable {
     public static final long DEFAULT_SPECIFIER_TIMEOUT_MS = 15_000L;
+    public static final int P2P_IPV4_RETRY_ATTEMPTS = 10;
+    public static final long P2P_IPV4_RETRY_DELAY_MS = 200L;
     private static final long LINK_PROPERTIES_WAIT_MS = 5_000L;
 
     /** Parameters for app-scoped {@link WifiNetworkSpecifier} direct hotspot connection. */
@@ -103,7 +109,10 @@ public final class WifiLanRoute implements AutoCloseable {
 
         void release() {
             if (releaseAction != null && released.compareAndSet(false, true)) {
-                releaseAction.run();
+                try {
+                    releaseAction.run();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -200,19 +209,104 @@ public final class WifiLanRoute implements AutoCloseable {
     }
 
     /**
+     * Null-safe single-shot reader for a usable non-loopback, non-link-local IPv4 address assigned
+     * to {@code interfaceName} (e.g. {@code p2p0} getting {@code 192.168.49.x} from GO DHCP).
+     */
+    public static Inet4Address resolveInterfaceIpv4(String interfaceName) {
+        if (interfaceName == null) {
+            return null;
+        }
+        String trimmed = interfaceName.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        try {
+            NetworkInterface ni = NetworkInterface.getByName(trimmed);
+            if (ni == null) {
+                return null;
+            }
+            Enumeration<InetAddress> addresses = ni.getInetAddresses();
+            if (addresses == null) {
+                return null;
+            }
+            for (InetAddress addr : Collections.list(addresses)) {
+                if (!(addr instanceof Inet4Address ipv4)) {
+                    continue;
+                }
+                if (ipv4.isLoopbackAddress() || ipv4.isLinkLocalAddress() || ipv4.isAnyLocalAddress()) {
+                    continue;
+                }
+                return ipv4;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * Retries reading a usable IPv4 address from {@code interfaceName} for a short window to handle
+     * {@code p2p0} coming UP slightly before DHCP assigns {@code 192.168.49.x}.
+     */
+    public static Inet4Address waitForInterfaceIpv4(String interfaceName, int maxAttempts, long retryDelayMs) {
+        return waitForInterfaceIpv4(() -> resolveInterfaceIpv4(interfaceName), maxAttempts, retryDelayMs);
+    }
+
+    /** Pure JVM-testable retry loop for waiting on delayed interface DHCP IPv4 assignment. */
+    static Inet4Address waitForInterfaceIpv4(Supplier<Inet4Address> probe, int maxAttempts, long retryDelayMs) {
+        if (probe == null) {
+            return null;
+        }
+        int attempts = Math.max(1, maxAttempts);
+        long delayMs = Math.max(0L, retryDelayMs);
+        for (int i = 0; i < attempts; i++) {
+            try {
+                Inet4Address found = probe.get();
+                if (found != null) {
+                    return found;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (i + 1 < attempts && delayMs > 0L) {
+                try {
+                    Thread.sleep(delayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * Adapts a verified Wi-Fi Direct {@link P2pController.Route} ({@code p2p0}, phone local IPv4,
      * dashboard GO {@code 192.168.49.1}, optional {@link Network}) for {@link PxcConnection}.
      *
-     * <p>Does not own a {@link WifiNetworkSpecifier} lease, so {@link #close()} is a no-op and
-     * leaves {@link P2pController}'s group intact.
+     * <p>Guards against null {@code local} by briefly retrying {@code p2p0} DHCP IPv4 resolution,
+     * and does not own a {@link WifiNetworkSpecifier} lease so {@link #close()} is a safe no-op.
      */
     public static WifiLanRoute fromP2pRoute(P2pController.Route route) {
-        Objects.requireNonNull(route, "route");
+        if (route == null) {
+            throw new IllegalArgumentException("P2P 路由为空");
+        }
+        Inet4Address remote = route.remote();
+        if (remote == null) {
+            throw new IllegalStateException("P2P 路由缺少仪表 GO IPv4 地址");
+        }
+        Inet4Address local = route.local();
+        String iface = route.iface() == null ? "" : route.iface().trim();
+        if (local == null && !iface.isEmpty()) {
+            local = waitForInterfaceIpv4(iface, P2P_IPV4_RETRY_ATTEMPTS, P2P_IPV4_RETRY_DELAY_MS);
+        }
+        if (local == null) {
+            throw new IllegalStateException("P2P 接口 " + (iface.isEmpty() ? "(未知)" : iface)
+                    + " 尚未分配有效本机 IPv4（DHCP 未就绪）");
+        }
         return new WifiLanRoute(
-                Objects.requireNonNull(route.local(), "route.local"),
-                Objects.requireNonNull(route.remote(), "route.remote"),
+                local,
+                remote,
                 route.network(),
-                route.iface(),
+                iface,
                 false,
                 null,
                 true);
@@ -244,26 +338,32 @@ public final class WifiLanRoute implements AutoCloseable {
         Inet4Address bestLocal = null;
         Inet4Address bestGateway = null;
 
-        for (Network candidate : cm.getAllNetworks()) {
-            NetworkCapabilities caps = cm.getNetworkCapabilities(candidate);
-            if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                continue;
-            }
-            LinkProperties props = cm.getLinkProperties(candidate);
-            if (props == null) {
-                continue;
-            }
-            Inet4Address local = firstUsableIpv4(props);
-            if (local == null) {
-                continue;
-            }
-            Inet4Address gateway = defaultIpv4Gateway(props, local);
-            boolean better = bestNetwork == null || (bestGateway == null && gateway != null);
-            if (better) {
-                bestNetwork = candidate;
-                bestLinks = props;
-                bestLocal = local;
-                bestGateway = gateway;
+        Network[] allNetworks = cm.getAllNetworks();
+        if (allNetworks != null) {
+            for (Network candidate : allNetworks) {
+                if (candidate == null) {
+                    continue;
+                }
+                NetworkCapabilities caps = cm.getNetworkCapabilities(candidate);
+                if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    continue;
+                }
+                LinkProperties props = cm.getLinkProperties(candidate);
+                if (props == null) {
+                    continue;
+                }
+                Inet4Address local = firstUsableIpv4(props);
+                if (local == null) {
+                    continue;
+                }
+                Inet4Address gateway = defaultIpv4Gateway(props, local);
+                boolean better = bestNetwork == null || (bestGateway == null && gateway != null);
+                if (better) {
+                    bestNetwork = candidate;
+                    bestLinks = props;
+                    bestLocal = local;
+                    bestGateway = gateway;
+                }
             }
         }
 

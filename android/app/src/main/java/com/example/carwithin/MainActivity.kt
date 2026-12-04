@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
     private var wifiPermissionDenied by mutableStateOf(false)
     private var bound = false
     private var resumed by mutableStateOf(false)
+    private var lastNwgButtonClickAtMs = 0L
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             projection = (binder as ProjectionService.LocalBinder).service
@@ -175,6 +176,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashStore.install(this)
         enableEdgeToEdge()
         bound = bindService(Intent(this, ProjectionService::class.java), connection, Context.BIND_AUTO_CREATE)
         setContent { CarWithinTheme { Interface() } }
@@ -724,7 +726,9 @@ class MainActivity : ComponentActivity() {
             .filter { DeviceCatalog.nwg150Candidate(it.deviceName, state.nwgP2pPrefix) }
             .sortedBy { it.deviceName.orEmpty() }
         LaunchedEffect(state.nwgLogs.size) {
-            if (state.nwgLogs.isNotEmpty()) {
+            val showingPinnedCrashOnly = !state.nwgRunning &&
+                state.nwgLogs.firstOrNull()?.startsWith(CrashStore.CRASH_HEADER) == true
+            if (state.nwgLogs.isNotEmpty() && !showingPinnedCrashOnly) {
                 logScroll.scrollTo(logScroll.maxValue)
             }
         }
@@ -873,6 +877,9 @@ class MainActivity : ComponentActivity() {
 
                 Button(
                     onClick = {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (ProjectionService.shouldDebounce(lastNwgButtonClickAtMs, now)) return@Button
+                        lastNwgButtonClickAtMs = now
                         if (state.nwgRunning) service.stopNwgTestPattern()
                         else startNwgWithPermission()
                     },
